@@ -23,6 +23,8 @@ from views.song_card import DummyCard
 
 
 class ViewerFixture:
+    _xScrollClipWidth = LyricsViewer._xScrollClipWidth
+    _contentWidth = LyricsViewer._contentWidth
     _colorPayload = LyricsViewer._colorPayload
     _payloadColor = LyricsViewer._payloadColor
     _renderLinePayload = LyricsViewer._renderLinePayload
@@ -31,6 +33,8 @@ class ViewerFixture:
 
     def __init__(self, line: LyricInfo | YRCLyricInfo) -> None:
         self.ctx = SimpleNamespace(debugging=False)
+        self._compact = False
+        self.selecting = False
         self._cfg = SimpleNamespace(show_translation=True)
         self.ft = QFont('Arial', 14)
         self.tft = QFont('Arial', 10)
@@ -87,6 +91,23 @@ class MusicBridgeTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.app = QApplication.instance() or QApplication([])
+
+    def test_active_line_moves_to_margin_and_hit_area_tracks_scroll(self) -> None:
+        viewer = ViewerFixture(LyricInfo(0, 'first'))
+        viewer._view_lines.append(LyricInfo(3, 'second'))
+        viewer._view_y_offsets = [0.0, 64.0]
+        viewer._view_total_height = 128.0
+        viewer._shown_lines = [0, 1]
+        viewer.draw_x_offset = 0.0
+        for offset in (140.4, 83.7):
+            viewer._view_top_offset = offset
+            active, upcoming = viewer.lyricLayoutPayload()['lines']
+            self.assertEqual(active['x'], viewer.x_pad)
+            self.assertGreater(upcoming['x'], active['x'])
+            for item in (active, upcoming):
+                y = item['translation_baseline_y_from_center'] + viewer.height() / 2
+                self.assertEqual(LyricsViewer._lineIndexAt(viewer, y), item['index'])
+            self.assertEqual(LyricsViewer._lineIndexAt(viewer, offset + 140), -1)
 
     def test_painter_and_payload_share_positions_colors_and_yrc_clip(self) -> None:
         viewer = ViewerFixture(YRCLyricInfo(0.0, 2.0, 'song line'))

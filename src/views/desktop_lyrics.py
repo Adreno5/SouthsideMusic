@@ -63,7 +63,7 @@ class DesktopLyricsViewer(LyricsViewer):
         self._title_artist: str = ''
 
         self.scr_size: QSize = ctx.app.primaryScreen().size()
-        super().__init__(ctx)
+        super().__init__(ctx, compact=True)
 
         flags = (
             Qt.WindowType.FramelessWindowHint

@@ -34,7 +34,7 @@ def scenarioFor(case_id: str) -> dict[str, Any]:
     if case_id in ('llm_explain_code', 'llm_responses_tools'):
         return toolScenario(
             [
-                call('read', path='src/core/app_context.py', limit=90),
+                call('read', path='src/core/app_context.py', limit=160),
                 call('grep', path='src', pattern='addScheduledTask'),
             ],
             'AppContext schedules Qt work through addScheduledTask.',

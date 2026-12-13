@@ -326,6 +326,7 @@ class PlayingController(QOpenGLWidget):
 
         self.cover_label = SImageLabel()
         self.cover_label.setFixedWidth(52)
+        self._cover_image: QImage | None = None
         self.song_title_label = QLabel()
         self.lyrics_viewer = PlayingControllerLyricsViewer(ctx)
         self.is_expended = True
@@ -385,6 +386,7 @@ class PlayingController(QOpenGLWidget):
 
         self.setLayout(global_layout)
         for widget in (
+            self.cover_label,
             self.middle_container,
             self.middle_widget,
             self.song_title_label,
@@ -485,6 +487,7 @@ class PlayingController(QOpenGLWidget):
         self.norm_timer.target_value = 100000
 
         if song:
+            self._cover_image = None
             self.cover_label.clear()
             self.song_title_label.setText(song.name)
 
@@ -504,18 +507,29 @@ class PlayingController(QOpenGLWidget):
         if image is None:
             image = QImage.fromData(image_bytes)
         if image.isNull():
+            self._cover_image = None
             self.cover_label.clear()
             return
+        self._cover_image = image
+        self._applyPlaybackImage()
+
+    def _applyPlaybackImage(self) -> None:
+        image = self._cover_image
         target = self.cover_label.size()
-        pixmap = QPixmap.fromImage(image).scaled(
-            target,
-            Qt.AspectRatioMode.KeepAspectRatio,
-            Qt.TransformationMode.SmoothTransformation,
+        if image is None or target.isEmpty():
+            return
+        self.cover_label.setPixmap(
+            QPixmap.fromImage(image).scaled(
+                target,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
         )
-        self.cover_label.setPixmap(pixmap)
 
     @override
     def eventFilter(self, obj: QObject, event: QEvent) -> bool:
+        if obj is self.cover_label and event.type() == QEvent.Type.Resize:
+            self._applyPlaybackImage()
         if event.type() in (
             QEvent.Type.LayoutRequest,
             QEvent.Type.FontChange,

@@ -72,7 +72,7 @@ class EventBus:
         self.enabled = True
         self._main_dispatcher: _MainThreadDispatcher | None = None
         self._main_dispatcher_lock = threading.Lock()
-        
+
         self.enable_logging = False
 
         self._logger = logging.getLogger('event_bus')

@@ -3,16 +3,21 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
 import os
 import shutil
+import tempfile
 import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Literal
 
 from core.cache_cleanup import touchCacheFile
 from core.deferred_writes import getDeferredWriter
+
+_logger = logging.getLogger(__name__)
 
 _PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
 DATA_DIR = os.path.join(_PROJECT_ROOT, 'data')
@@ -39,8 +44,8 @@ _lyric_write_lock = threading.Lock()
 
 def _loadCacheIndex() -> dict[str, dict[str, str]]:
     global _cache_index, _cache_index_key, _cache_index_loaded
-    key = _fileKey(_CACHE_INDEX_PATH)
     with _cache_index_lock:
+        key = _fileKey(_CACHE_INDEX_PATH)
         if _cache_index_loaded and key == _cache_index_key:
             return _cache_index
         _cache_index_loaded = True
@@ -48,8 +53,12 @@ def _loadCacheIndex() -> dict[str, dict[str, str]]:
         if key is None:
             _cache_index = {}
             return _cache_index
-        with open(_CACHE_INDEX_PATH, 'r', encoding='utf-8') as f:
-            loaded = json.load(f)
+        try:
+            with open(_CACHE_INDEX_PATH, 'r', encoding='utf-8') as f:
+                loaded = json.load(f)
+        except (OSError, ValueError):
+            _logger.exception('failed to read cache index')
+            loaded = {}
         if isinstance(loaded, dict):
             _cache_index = loaded
         else:
@@ -58,33 +67,19 @@ def _loadCacheIndex() -> dict[str, dict[str, str]]:
 
 
 def _saveCacheIndex() -> None:
-    global _cache_index
+    global _cache_index_key
     with _cache_index_lock:
-        data = {song_id: entry.copy() for song_id, entry in _cache_index.items()}
-    _writeCacheIndex(data)
-
-
-def _scheduleCacheIndexSave() -> None:
-    with _cache_index_lock:
-        data = {song_id: entry.copy() for song_id, entry in _cache_index.items()}
-    _cache_index_writer.submit(lambda: _writeCacheIndex(data))
-
-
-def _writeCacheIndex(data: dict[str, dict[str, str]]) -> None:
-    global _cache_index, _cache_index_key, _cache_index_loaded
+        data = _cache_index.copy()
     os.makedirs(DATA_DIR, exist_ok=True)
     temporary = _CACHE_INDEX_PATH + '.tmp'
+    with open(temporary, 'w', encoding='utf-8') as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
     with _cache_index_lock:
-        with open(temporary, 'w', encoding='utf-8') as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
         os.replace(temporary, _CACHE_INDEX_PATH)
-        _cache_index = {song_id: entry.copy() for song_id, entry in data.items()}
-        _cache_index_loaded = True
         _cache_index_key = _fileKey(_CACHE_INDEX_PATH)
 
 
 def _updateCacheIndex(song_id: str, image_hash: str = '', audio_hash: str = '') -> None:
-    global _cache_index
     with _cache_index_lock:
         idx = _loadCacheIndex()
         entry = dict(idx.get(song_id, {}))
@@ -94,11 +89,41 @@ def _updateCacheIndex(song_id: str, image_hash: str = '', audio_hash: str = '') 
             entry['content_cache_hash'] = audio_hash
         if entry:
             idx[song_id] = entry
-            _scheduleCacheIndexSave()
+            _cache_index_writer.submit(_saveCacheIndex)
 
 
 def getCachedHashes(song_id: str) -> dict[str, str]:
-    return _loadCacheIndex().get(song_id, {})
+    return _loadCacheIndex().get(song_id, {}).copy()
+
+
+def commitCacheFile(path: Path, cache_hash: str) -> None:
+    destination = path.with_name(cache_hash)
+    if not destination.exists():
+        try:
+            path.replace(destination)
+            return
+        except PermissionError:
+            if not destination.is_file():
+                raise
+    touchCacheFile(str(destination))
+
+
+def storeCacheFile(data: bytes, cache_dir: str) -> str:
+    os.makedirs(cache_dir, exist_ok=True)
+    cache_hash = hashlib.sha256(data).hexdigest()
+    cache_path = os.path.join(cache_dir, cache_hash)
+    if os.path.isfile(cache_path):
+        touchCacheFile(cache_path)
+        return cache_hash
+    fd, raw_path = tempfile.mkstemp(dir=cache_dir, suffix='.part')
+    path = Path(raw_path)
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            f.write(data)
+        commitCacheFile(path, cache_hash)
+    finally:
+        path.unlink(missing_ok=True)
+    return cache_hash
 
 
 @dataclass
@@ -171,14 +196,14 @@ def _song_id_from_object(obj: object) -> str:
 
 def _load_count() -> dict[str, int]:
     global _count_cache, _count_cache_key
-    key = _fileKey(COUNT_FILE)
     with _count_lock:
+        key = _fileKey(COUNT_FILE)
         if _count_cache is not None and key == _count_cache_key:
-            return dict(_count_cache)
+            return _count_cache
         if key is None:
             _count_cache = {}
             _count_cache_key = None
-            return {}
+            return _count_cache
         with open(COUNT_FILE, 'r', encoding='utf-8') as fp:
             content = fp.read().strip()
         obj: object = {}
@@ -197,35 +222,21 @@ def _load_count() -> dict[str, int]:
         else:
             _count_cache = {}
         _count_cache_key = key
-        return dict(_count_cache)
+        return _count_cache
 
 
-def _normalize_count(obj: dict[str, int]) -> dict[str, int]:
-    result: dict[str, int] = {}
-    for song_id, count in obj.items():
-        key = _song_id_from_object(song_id)
-        if not key:
-            continue
-        result[key] = result.get(key, 0) + _intFromObject(count)
-    return result
-
-
-def _save_count(obj: dict[str, int]) -> None:
-    global _count_cache, _count_cache_key
-    data = _normalize_count(obj)
+def _save_count() -> None:
+    global _count_cache_key
+    with _count_lock:
+        data = _load_count().copy()
+    data.pop('', None)
     os.makedirs(DATA_DIR, exist_ok=True)
     temporary = COUNT_FILE + '.tmp'
+    with open(temporary, 'w', encoding='utf-8') as fp:
+        json.dump(data, fp, indent=4)
     with _count_lock:
-        with open(temporary, 'w', encoding='utf-8') as fp:
-            json.dump(data, fp, indent=4)
         os.replace(temporary, COUNT_FILE)
-        _count_cache = dict(data)
         _count_cache_key = _fileKey(COUNT_FILE)
-
-
-def _scheduleCountSave(obj: dict[str, int]) -> None:
-    data = _normalize_count(obj)
-    _count_writer.submit(lambda: _save_count(data))
 
 
 def _fileKey(path: str) -> tuple[str, int, int] | None:
@@ -272,15 +283,14 @@ class SongStorable:
         self.artists = info.artists
         self.id = _song_id_from_object(info.id)
         self.duration = max(0, _intFromObject(info.duration))
-        self._ensureArtists()
 
         if isinstance(image, bytes):
-            self._writeCache(image, IMAGE_DATA_DIR, 'image_cache_hash')
+            self.cacheImage(image)
         else:
             self.image_cache_hash = image_cache_hash
 
         if isinstance(music_bin, bytes):
-            self._writeCache(music_bin, MUSIC_DATA_DIR, 'content_cache_hash')
+            self.cacheAudio(music_bin)
         else:
             self.content_cache_hash = content_cache_hash
 
@@ -299,7 +309,7 @@ class SongStorable:
             obj = _load_count()
             if self.id not in obj:
                 obj[self.id] = 0
-            _scheduleCountSave(obj)
+            _count_writer.submit(_save_count)
 
     def incrementCount(self, count: int) -> None:
         with _count_lock:
@@ -307,26 +317,27 @@ class SongStorable:
             key = _song_id_from_object(self.id)
             obj[key] = obj.get(key, 0) + count
             self.count = obj[key]
-            _scheduleCountSave(obj)
+            _count_writer.submit(_save_count)
 
         from services.events import Events, event_bus
 
         event_bus.emitInMainThread(Events.STORABLE_COUNT_CHANGED, self)
 
-    def _ensureArtists(self) -> None:
+    def ensureDetails(self, detail: TrackDetailInfo | None = None) -> None:
         if (self.artists and self.duration > 0) or not self.id:
             return
-        try:
+        if detail is None:
             from core.backend import getBackend
 
-            detail = getBackend().getTrackDetail(self.id)
-            if not self.artists:
-                self.artists = detail.artists
-            if self.duration <= 0:
-                self.duration = max(0, _intFromObject(detail.duration))
-        except Exception:
-            if not self.artists:
-                self.artists = []
+            try:
+                detail = getBackend().getTrackDetail(self.id)
+            except Exception:
+                _logger.warning('failed to fetch track details for %s', self.id)
+                return
+        if not self.artists:
+            self.artists = detail.artists
+        if self.duration <= 0:
+            self.duration = max(0, _intFromObject(detail.duration))
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, SongStorable):
@@ -336,21 +347,13 @@ class SongStorable:
     def __hash__(self) -> int:
         return hash(self.id)
 
-    def _writeCache(self, data: bytes, cache_dir: str, hash_attr: str) -> str:
-        os.makedirs(cache_dir, exist_ok=True)
-        cache_hash = hashlib.sha256(data).hexdigest()
-        cache_path = os.path.join(cache_dir, cache_hash)
-        if not os.path.exists(cache_path):
-            with open(cache_path, 'wb') as f:
-                f.write(data)
-        touchCacheFile(cache_path)
-        setattr(self, hash_attr, cache_hash)
+    def applyCacheHashes(self, image_hash: str = '', audio_hash: str = '') -> None:
+        if image_hash:
+            self.image_cache_hash = image_hash
+        if audio_hash:
+            self.content_cache_hash = audio_hash
         if self.id:
-            if hash_attr == 'image_cache_hash':
-                _updateCacheIndex(self.id, image_hash=cache_hash)
-            elif hash_attr == 'content_cache_hash':
-                _updateCacheIndex(self.id, audio_hash=cache_hash)
-        return cache_hash
+            _updateCacheIndex(self.id, image_hash, audio_hash)
 
     @staticmethod
     def _ensureCacheDirs() -> None:
@@ -409,10 +412,14 @@ class SongStorable:
         )
 
     def cacheImage(self, data: bytes) -> str:
-        return self._writeCache(data, IMAGE_DATA_DIR, 'image_cache_hash')
+        image_hash = storeCacheFile(data, IMAGE_DATA_DIR)
+        self.applyCacheHashes(image_hash=image_hash)
+        return image_hash
 
     def cacheAudio(self, data: bytes) -> str:
-        return self._writeCache(data, MUSIC_DATA_DIR, 'content_cache_hash')
+        audio_hash = storeCacheFile(data, MUSIC_DATA_DIR)
+        self.applyCacheHashes(audio_hash=audio_hash)
+        return audio_hash
 
     def _ensureCacheFields(self) -> None:
         self.id = _song_id_from_object(self.id)

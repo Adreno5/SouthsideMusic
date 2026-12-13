@@ -203,10 +203,25 @@ class EventsServices(QObject):
         return bool(dialog.exec())
 
     def cloudRemoveFolder(self, card: CloudFolderCard) -> None:
-        confirmed = self._confirmRemoveFolder(card.folder.folder_name)
-        if confirmed:
-            getBackend().removePlaylist(card.folder.id)
+        if not self._confirmRemoveFolder(card.folder.folder_name):
+            return
+        folder_id = card.folder.id
+        error: Exception | None = None
+
+        def remove() -> None:
+            nonlocal error
+            try:
+                getBackend().removePlaylist(folder_id)
+            except Exception as exc:
+                error = exc
+
+        def finish() -> None:
+            if error is not None:
+                InfoBar.error('Error', str(error), parent=self.ctx.main_window)
+                return
             event_bus.emit(Events.MWINDOW_REFRESH_FOLDERS)
+
+        asyncTask(remove, (), self, finish)
 
     def cloudRenameFolder(self, card: CloudFolderCard):
         new_name = getTextLineedit(

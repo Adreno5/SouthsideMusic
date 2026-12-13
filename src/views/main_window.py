@@ -3,6 +3,9 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections.abc import Iterator
+
+from shiboken6 import isValid
 
 from PySide6.QtGui import QMouseEvent
 
@@ -578,94 +581,86 @@ class MainWindow(FluentWindowBase):
         self.folders_list.clear()
         self._folder_header_items.clear()
 
-        local_item = QListWidgetItem(tr('main_window.local'))
-        self._folder_header_items.append((local_item, 'main_window.local'))
-        self.folders_list.addItem(local_item)
-
-        for folder in favorites_manager.folders:
-            card = LocalFolderCard(folder, self.folders_list.width(), self.ctx)
-            card.clicked.connect(lambda f=folder: self._openFolder(f))
+        def _addCard(folder: LocalFolderInfo | CloudFolderInfo, row: int) -> None:
+            width = self.folders_list.width()
+            card: LocalFolderCard | CloudFolderCard
+            if isinstance(folder, LocalFolderInfo):
+                card = LocalFolderCard(folder, width, self.ctx)
+            else:
+                card = CloudFolderCard(folder, width, self.ctx)
+            card.clicked.connect(lambda: self._openFolder(folder))
             item = QListWidgetItem()
             item.setData(Qt.ItemDataRole.UserRole, folder)
             item.setSizeHint(card.sizeHint())
-            self.folders_list.addItem(item)
+            self.folders_list.insertItem(row, item)
             self.folders_list.setItemWidget(item, card)
 
+        def _current() -> bool:
+            return isValid(self) and refresh_seq == self._folder_refresh_seq
+
+        def _show(
+            folders: list[LocalFolderInfo] | list[CloudFolderInfo], cloud: bool
+        ) -> Iterator[None]:
+            if not _current():
+                return
+            self._addFolderHeader('main_window.cloud' if cloud else 'main_window.local')
+            for folder in folders:
+                _addCard(folder, self.folders_list.count())
+                yield
+                if not _current():
+                    return
+
+            item = QListWidgetItem()
+            widget = TransparentPushButton(FluentIcon.ADD_TO, '')
+            bindText(widget, 'main_window.add_folder')
+            widget.clicked.connect(
+                self.onAddCloudFolder if cloud else self.onAddLocalFolder
+            )
+            item.setSizeHint(widget.sizeHint())
+            self.folders_list.addItem(item)
+            self.folders_list.setItemWidget(item, widget)
+            if (
+                cloud
+                and isinstance(open_folder, CloudFolderInfo)
+                and open_folder is self._fp.curr_cloud_folder
+                and open_folder in folders
+            ):
+                self._fp.setDisplayFolder(open_folder)
+            if not cloud and getBackend().loggedIn():
+                asyncTask(_cloud, (), self)
+                asyncTask(_dailyRecommend, (), self)
+            else:
+                self.refresh_button.setEnabled(True)
+
+        def _cloud() -> None:
+            try:
+                playlists = getBackend().getUserPlaylists()
+            except Exception as error:
+                self._logger.exception(error)
+                playlists = []
+            self.ctx.addScheduledSteps(_show(playlists, True))
+
+        def _dailyRecommend() -> None:
+            try:
+                songs = getBackend().getDailyRecommendSongs()
+            except Exception as error:
+                self._logger.exception(error)
+                return
+
+            def add() -> None:
+                if _current():
+                    _addCard(
+                        LocalFolderInfo(tr('main_window.daily_recommend'), songs), 0
+                    )
+
+            self.ctx.addScheduledTask(add)
+
         if (
-            open_folder
-            and isinstance(open_folder, LocalFolderInfo)
+            isinstance(open_folder, LocalFolderInfo)
             and open_folder in favorites_manager.folders
         ):
             self._fp.setDisplayFolder(open_folder)
-
-        item = QListWidgetItem()
-        widget = TransparentPushButton(FluentIcon.ADD_TO, '')
-        bindText(widget, 'main_window.add_folder')
-        widget.clicked.connect(self.onAddLocalFolder)
-        item.setSizeHint(widget.sizeHint())
-        self.folders_list.addItem(item)
-        self.folders_list.setItemWidget(item, widget)
-
-        def _cloud() -> None:
-            playlists = getBackend().getUserPlaylists()
-
-            def add() -> None:
-                nonlocal playlists
-                if refresh_seq != self._folder_refresh_seq:
-                    return
-                self._addFolderHeader('main_window.cloud')
-                for inf in playlists:
-                    card = CloudFolderCard(inf, self.folders_list.width(), self.ctx)
-                    card.clicked.connect(lambda f=inf: self._openFolder(f))
-                    item = QListWidgetItem()
-                    item.setData(Qt.ItemDataRole.UserRole, inf)
-                    item.setSizeHint(card.sizeHint())
-                    self.folders_list.addItem(item)
-                    self.folders_list.setItemWidget(item, card)
-
-                if (
-                    open_folder
-                    and isinstance(open_folder, CloudFolderInfo)
-                    and open_folder in playlists
-                ):
-                    self._fp.setDisplayFolder(open_folder)
-
-                item = QListWidgetItem()
-                widget = TransparentPushButton(FluentIcon.ADD_TO, '')
-                bindText(widget, 'main_window.add_folder')
-                widget.clicked.connect(self.onAddCloudFolder)
-                item.setSizeHint(widget.sizeHint())
-                self.folders_list.addItem(item)
-                self.folders_list.setItemWidget(item, widget)
-
-                self.refresh_button.setEnabled(True)
-
-            self.ctx.addScheduledTask(add)
-
-        def _dailyRecommend() -> None:
-            songs = getBackend().getDailyRecommendSongs()
-
-            def add() -> None:
-                nonlocal songs
-                if refresh_seq != self._folder_refresh_seq:
-                    return
-                inf = LocalFolderInfo(tr('main_window.daily_recommend'), songs)
-                card = LocalFolderCard(inf, self.folders_list.width(), self.ctx)
-                card.clicked.connect(lambda f=inf: self._openFolder(f))
-                item = QListWidgetItem()
-                item.setData(Qt.ItemDataRole.UserRole, inf)
-                item.setSizeHint(card.sizeHint())
-                self.folders_list.insertItem(0, item)
-                self.folders_list.setItemWidget(item, card)
-
-            self.ctx.addScheduledTask(add)
-
-        if getBackend().loggedIn():
-            asyncTask(_cloud, (), self)
-            asyncTask(_dailyRecommend, (), self)
-        else:
-            self.refresh_button.setEnabled(True)
-
+        self.ctx.addScheduledSteps(_show(favorites_manager.folders.copy(), False))
         scheduleFavoritesSave()
 
     def refreshLoginInformations(self) -> None:

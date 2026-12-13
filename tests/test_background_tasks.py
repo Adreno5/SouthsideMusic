@@ -1,23 +1,38 @@
 from __future__ import annotations
 
+import json
 import sys
+import tempfile
 import threading
 import time
 import unittest
+from collections.abc import Iterator
 from pathlib import Path
-from typing import cast, override
+from typing import Any, cast, override
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from PySide6.QtCore import QCoreApplication, QEvent, QObject, QThread
+from PySide6.QtCore import (
+    QCoreApplication,
+    QEvent,
+    QEventLoop,
+    QObject,
+    QThread,
+    QTimer,
+)
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 import shiboken6
 
-from core.downloader import TaskManager
-from services.events import Events, EventBus
+from core import models
+from core.app_context import AppContext
+from core.deferred_writes import DeferredWriter
+from core.downloader import TaskManager, _DownloadWorker, throttledProgress
+from core.favorites import FavoritesManager
+from core.models import ArtistInfo, SongInfo, SongStorable
+from services.events import Events, EventBus, event_bus
 
 
 class BackgroundTaskTests(unittest.TestCase):
@@ -38,6 +53,214 @@ class BackgroundTaskTests(unittest.TestCase):
             shiboken6.delete(self.parent)
         QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         cast(QApplication, self._app).processEvents()
+
+    def test_burst_yields_and_resumes_on_gui_thread(self) -> None:
+        ctx = AppContext()
+        received: list[tuple[int, QThread]] = []
+        wakes = Mock()
+        ctx._scheduled_task_runner.scheduledTaskRequested.connect(wakes)
+
+        def apply(value: int) -> None:
+            received.append((value, QThread.currentThread()))
+
+        def produce() -> None:
+            for value in range(100):
+                ctx.addScheduledTask(apply, value=value)
+
+        thread = threading.Thread(target=produce)
+        thread.start()
+        thread.join(2)
+        self.assertFalse(thread.is_alive())
+        self.assertFalse(received)
+        runner = ctx._scheduled_task_runner
+        with patch('core.app_context.time.perf_counter', side_effect=[0, 1]):
+            QCoreApplication.sendPostedEvents(runner, QEvent.Type.MetaCall)
+        self.assertEqual(received, [(0, QThread.currentThread())])
+        with patch('core.app_context.time.perf_counter', return_value=1):
+            QCoreApplication.sendPostedEvents(runner, QEvent.Type.MetaCall)
+        QCoreApplication.processEvents()
+        self.assertEqual(received, [(i, QThread.currentThread()) for i in range(100)])
+        self.assertLessEqual(wakes.call_count, 3)
+
+    def test_modal_loop_does_not_block_pending_or_new_tasks(self) -> None:
+        for already_queued in (True, False):
+            ctx = AppContext()
+            loop = QEventLoop()
+            timer = QTimer()
+            timer.setSingleShot(True)
+            timer.timeout.connect(loop.quit)
+            seen: list[str] = []
+
+            def close() -> None:
+                seen.append('close')
+                loop.quit()
+
+            def show() -> None:
+                if not already_queued:
+                    QTimer.singleShot(0, lambda: ctx.addScheduledTask(close))
+                timer.start(500)
+                loop.exec()
+                timer.stop()
+                seen.append('returned')
+
+            ctx.addScheduledTask(show)
+            if already_queued:
+                ctx.addScheduledTask(close)
+            QTest.qWait(25)
+            self.assertEqual(seen, ['close', 'returned'])
+
+    def test_missing_song_details_do_not_start_network_in_constructor(self) -> None:
+        with patch('core.backend.getBackend') as backend:
+            song = SongStorable(SongInfo('test', [], '1', 0))
+            backend.assert_not_called()
+            detail = Mock(artists=[ArtistInfo(1, 'singer')], duration=123)
+            song.ensureDetails(detail)
+            self.assertEqual(song.artists, detail.artists)
+            self.assertEqual(song.duration, 123)
+            song.ensureDetails()
+            backend.assert_not_called()
+
+    def test_steps_share_the_queue_and_leave_room_for_controls(self) -> None:
+        ctx = AppContext()
+        seen: list[str] = []
+
+        def rows(name: str) -> Iterator[None]:
+            for index in range(2):
+                seen.append(f'{name}{index}')
+                yield
+
+        ctx.addScheduledSteps(rows('a'))
+        ctx.addScheduledSteps(rows('b'))
+        ctx.addScheduledTask(seen.append, 'play')
+        self.assertEqual(seen, [])
+        QTest.qWait(25)
+        self.assertEqual(seen, ['a0', 'b0', 'play', 'a1', 'b1'])
+
+    def test_slow_saves_do_not_hold_read_locks_or_revert_newer_changes(self) -> None:
+        started = threading.Event()
+        resume = threading.Event()
+        dump = json.dump
+
+        def slowDump(*args: Any, **kwargs: Any) -> None:
+            started.set()
+            resume.wait(5)
+            dump(*args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as directory:
+            writer = DeferredWriter('test')
+            index = Path(directory, 'index.json')
+            count = Path(directory, 'count.json')
+            with (
+                patch.multiple(
+                    models,
+                    DATA_DIR=directory,
+                    _CACHE_INDEX_PATH=str(index),
+                    _cache_index_writer=writer,
+                    _cache_index={},
+                    _cache_index_key=None,
+                    _cache_index_loaded=False,
+                    COUNT_FILE=str(count),
+                    _count_writer=writer,
+                    _count_cache=None,
+                    _count_cache_key=None,
+                ),
+                patch('core.models.json.dump', side_effect=slowDump),
+                patch.object(event_bus, 'emitInMainThread'),
+            ):
+                song = SongStorable(SongInfo('test', [ArtistInfo(1, 'a')], '1', 0, 1))
+                for lock in (models._cache_index_lock, models._count_lock):
+                    started.clear()
+                    resume.clear()
+                    try:
+                        if lock is models._cache_index_lock:
+                            song.applyCacheHashes(image_hash='cover')
+                        else:
+                            song.incrementCount(1)
+                        self.assertTrue(started.wait(2))
+                        self.assertTrue(lock.acquire(blocking=False))
+                        lock.release()
+                        if lock is models._cache_index_lock:
+                            song.applyCacheHashes(audio_hash='audio')
+                            models._updateCacheIndex('2', audio_hash='other')
+                        else:
+                            song.incrementCount(1)
+                            self.assertEqual(song.count, 2)
+                    finally:
+                        resume.set()
+                        self.assertTrue(writer.flush(3))
+                saved = json.loads(index.read_text())
+                self.assertEqual(saved['1']['image_cache_hash'], 'cover')
+                self.assertEqual(saved['1']['content_cache_hash'], 'audio')
+                self.assertEqual(saved['2']['content_cache_hash'], 'other')
+                self.assertEqual(json.loads(count.read_text()), {'1': 2})
+
+    def test_favorites_remain_editable_during_disk_write(self) -> None:
+        manager = FavoritesManager()
+        writer = DeferredWriter('test-favorites')
+        started = threading.Event()
+        resume = threading.Event()
+        saved: list[list[str]] = []
+
+        def slowSave(data: list[dict]) -> None:
+            saved.append([folder['folder_name'] for folder in data])
+            started.set()
+            resume.wait(5)
+
+        with (
+            patch('core.favorites._favorites_writer', writer),
+            patch('core.favorites._write_raw', side_effect=slowSave),
+        ):
+            try:
+                manager.addFolder('first')
+                self.assertTrue(started.wait(2))
+                self.assertTrue(manager._lock.acquire(blocking=False))
+                manager._lock.release()
+                manager.addFolder('second')
+            finally:
+                resume.set()
+                self.assertTrue(writer.flush(3))
+        self.assertEqual(saved[0], ['first'])
+        self.assertCountEqual(saved[-1], ['first', 'second'])
+
+    def test_scheduling_is_not_recursive_and_recovers_after_failure(self) -> None:
+        ctx = AppContext()
+        seen: list[str] = []
+
+        def first() -> None:
+            ctx.addScheduledTask(seen.append, 'nested')
+            seen.append('first')
+            raise ValueError('test')
+
+        ctx.addScheduledTask(first)
+        ctx.addScheduledTask(seen.append, 'second')
+        self.assertEqual(seen, [])
+        with self.assertLogs('core.app_context', level='ERROR'):
+            QTest.qWait(25)
+        self.assertEqual(seen, ['first', 'second', 'nested'])
+        ctx.addScheduledTask(seen.append, 'next burst')
+        QTest.qWait(25)
+        self.assertEqual(seen[-1], 'next burst')
+
+    def test_progress_is_limited_before_delivery_and_completion_is_not_lost(
+        self,
+    ) -> None:
+        updates: list[float] = []
+        report = throttledProgress(updates.append)
+        with patch(
+            'core.downloader.time.monotonic', side_effect=[1, 1.01, 1.06, 1.07, 1.08]
+        ):
+            for progress in [0.1, 0.2, 0.3, 1, 1.1]:
+                report(progress)
+        self.assertEqual(updates, [0.1, 0.3, 1.0])
+        updates.clear()
+        worker = _DownloadWorker('', {}, None, 1, 1, updates.append)
+        with (
+            patch('core.downloader.requests.get') as get,
+            patch('core.downloader.time.monotonic', return_value=1),
+        ):
+            get.return_value.iter_content.return_value = [b'x'] * 1024
+            self.assertEqual(worker._download_single(1024), b'x' * 1024)
+        self.assertEqual(updates, [1 / 1024, 1.0])
 
     def test_parent_deleted_while_task_runs_skips_finished_callback(self) -> None:
         entered = threading.Event()

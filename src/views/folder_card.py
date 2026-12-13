@@ -7,10 +7,9 @@ import shiboken6
 
 from core.app_context import AppContext
 from core.cache_cleanup import touchCacheFile
-from core.downloader import asyncTask
 from core.favorites import favorites_manager
 from core.icons import SouthsideIcon
-from core.image import loadImageFromBytes, loadImageFromPath
+from core.image import loadImageFromBytes, loadImageFromPath, submitImageTask
 from core.models import (
     CloudFolderInfo,
     LocalFolderInfo,
@@ -37,6 +36,41 @@ def _setImage(label: QLabel, image: QImage) -> None:
     if not shiboken6.isValid(label) or image.isNull():
         return
     label.setPixmap(QPixmap.fromImage(image))
+
+
+def _loadCoverImage(ctx: AppContext, label: QLabel, url: str) -> None:
+    if not url:
+        return
+    target = label.size()
+    label_ref = weakref.ref(label)
+
+    def apply(image: QImage) -> None:
+        current = label_ref()
+        if current is not None:
+            _setImage(current, image)
+
+    def load() -> None:
+        if label_ref() is None:
+            return
+        path = os.path.join('data', 'cover', hashlib.sha256(url.encode()).hexdigest())
+        try:
+            if os.path.isfile(path):
+                image = loadImageFromPath(path, target)
+                touchCacheFile(path)
+            else:
+                response = requests.get(url, timeout=(3.05, 8))
+                response.raise_for_status()
+                image = loadImageFromBytes(response.content, target)
+                if image.isNull():
+                    return
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, 'wb') as stream:
+                    stream.write(response.content)
+        except (OSError, requests.RequestException):
+            return
+        ctx.addScheduledTask(apply, image)
+
+    submitImageTask(load)
 
 
 class LocalFolderCard(QWidget):
@@ -101,24 +135,24 @@ class LocalFolderCard(QWidget):
                 return
             first.image_cache_hash = storable.image_cache_hash
         target = QSize(self.img_label.size())
-        result: dict[str, QImage] = {}
+        ctx = self._ctx
         card_ref = weakref.ref(self)
 
         def _read() -> None:
+            if card_ref() is None:
+                return
             try:
-                result['image'] = loadImageFromBytes(first.getImageBytes(), target)
+                image = loadImageFromBytes(first.getImageBytes(), target)
             except (FileNotFoundError, PermissionError):
                 return
+            ctx.addScheduledTask(_apply, image)
 
-        def _apply() -> None:
+        def _apply(image: QImage) -> None:
             card = card_ref()
-            if card is None or not shiboken6.isValid(card.img_label):
-                return
-            image = result.get('image')
-            if image is not None and not image.isNull():
-                card.img_label.setPixmap(QPixmap.fromImage(image))
+            if card is not None and card.folder.songs and card.folder.songs[0] is first:
+                _setImage(card.img_label, image)
 
-        asyncTask(_read, (), self, _apply)
+        submitImageTask(_read)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -174,40 +208,7 @@ class CloudFolderCard(QWidget):
         title_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         layout.addWidget(title_label)
 
-        self._loadCoverImage()
-
-    def _loadCoverImage(self):
-        if not self.folder.image_url:
-            return
-        hashed = hashlib.sha256(self.folder.image_url.encode()).hexdigest()
-        file = os.path.join('data', 'cover', hashed)
-        target = QSize(self.img_label.size())
-        card_ref = weakref.ref(self)
-        result: dict[str, QImage] = {}
-
-        def _load() -> None:
-            try:
-                if os.path.isfile(file):
-                    result['image'] = loadImageFromPath(str(file), target)
-                    touchCacheFile(file)
-                    return
-                image_bytes = requests.get(
-                    self.folder.image_url, timeout=(3.05, 8)
-                ).content
-                os.makedirs(os.path.dirname(file), exist_ok=True)
-                with open(file, 'wb') as f:
-                    f.write(image_bytes)
-                result['image'] = loadImageFromBytes(image_bytes, target)
-            except (FileNotFoundError, PermissionError, requests.RequestException):
-                return
-
-        def _apply() -> None:
-            card = card_ref()
-            image = result.get('image')
-            if card is not None and image is not None:
-                _setImage(card.img_label, image)
-
-        asyncTask(_load, (), self._ctx.main_window, _apply)
+        _loadCoverImage(ctx, self.img_label, folder.image_url)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -280,38 +281,11 @@ class SearchCloudFolderCard(QWidget):
 
         layout.addLayout(right_layout)
 
-    def loadDetailAndImage(self):
-        if not self.folder.image_url:
+    def loadDetailAndImage(self) -> None:
+        if self.load:
             return
-        hashed = hashlib.sha256(self.folder.image_url.encode()).hexdigest()
-        file = os.path.join('data', 'cover', hashed)
-        target = QSize(self.img_label.size())
-        card_ref = weakref.ref(self)
-        result: dict[str, QImage] = {}
-
-        def _load() -> None:
-            try:
-                if os.path.isfile(file):
-                    result['image'] = loadImageFromPath(str(file), target)
-                    touchCacheFile(file)
-                    return
-                image_bytes = requests.get(
-                    self.folder.image_url, timeout=(3.05, 8)
-                ).content
-                os.makedirs(os.path.dirname(file), exist_ok=True)
-                with open(file, 'wb') as f:
-                    f.write(image_bytes)
-                result['image'] = loadImageFromBytes(image_bytes, target)
-            except (FileNotFoundError, PermissionError, requests.RequestException):
-                return
-
-        def _apply() -> None:
-            card = card_ref()
-            image = result.get('image')
-            if card is not None and image is not None:
-                _setImage(card.img_label, image)
-
-        asyncTask(_load, (), self._ctx.main_window, _apply)
+        self.load = True
+        _loadCoverImage(self._ctx, self.img_label, self.folder.image_url)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:

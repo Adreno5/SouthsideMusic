@@ -46,6 +46,7 @@ from core.audio_processing import (
 from core.beat import BeatDetector, BeatFrame
 from core.compute_worker import callCompute
 from core.config import cfg
+from core.crossfade import _apply_agc, _build_fades, _limit_samples, _silence_span
 from core.pcm_buffer import PcmBuffer, PcmFile
 from core.pcm_timeline import PcmTimeline
 from services.events import Events, event_bus
@@ -155,6 +156,7 @@ class AudioPlayer(QObject):
         self._queued_restore: PcmTimeline | None = None
         self._queued_start = 0
         self._track_origin = 0
+        self._track_transition_end = 0
         self._track_frames: int | None = None
         self.sample_rate: int = 88200
         self.channels: int = 1
@@ -407,6 +409,7 @@ class AudioPlayer(QObject):
         self._timeline = None
         self._queued_restore = None
         self._track_origin = 0
+        self._track_transition_end = 0
         self._track_frames = None
         self.sample_rate = prepared.sample_rate
         self.samples = prepared.samples
@@ -542,7 +545,6 @@ class AudioPlayer(QObject):
         following: PreparedAudioBuffer,
         next_gain: float,
     ) -> tuple[int, int] | None:
-        """Splice future PCM without stopping the stream or draining its queue."""
         with self._lock:
             if self._growing_file_path is not None:
                 return None
@@ -552,39 +554,87 @@ class AudioPlayer(QObject):
             rate = self.sample_rate
             origin = self._track_origin
             track_end = origin + round(self.getLength() * rate)
+            start = min(track_end, origin + round(start_seconds * rate))
+            if start < origin:
+                return None
+            earliest = self._track_transition_end
+            if (
+                transition is not None
+                and start <= self.current_index + self._BLOCK_SIZE * 2
+            ):
+                earliest = max(
+                    earliest, self.current_index + max(rate // 3, self._BLOCK_SIZE * 4)
+                )
+            overlap = max(0, earliest - start)
+            start += overlap
+            if start > track_end or self.current_index + self._BLOCK_SIZE * 2 >= start:
+                return None
+            restore = timeline.slice(start, track_end) if timeline is not None else None
             gain = self.loudness_gain
         following = self.convertBuffer(following, rate)
         if transition is not None:
             transition = self.convertBuffer(transition, rate)
-        start = min(track_end, origin + round(start_seconds * rate))
         fade_frames = len(transition.samples) if transition is not None else 0
-        if start < origin or fade_frames > len(following.samples):
+        if fade_frames > len(following.samples):
             return None
+        if overlap:
+            fade_frames = min(track_end - start, fade_frames - overlap)
+            if fade_frames < max(2, rate // 50):
+                return None
+        base = timeline if timeline is not None else PcmTimeline(2)
+        if restore is None:
+            prepared = self.convertBuffer(
+                PreparedAudioBuffer(source, rate, source.shape[1]), rate
+            )
+            base.append(prepared.samples, gain)
+            restore = base.slice(start, track_end)
         tail = PcmTimeline(2, start)
-        if transition is not None:
-            tail.append(transition.samples)
+        if overlap:
+            incoming = following.samples[:fade_frames] * next_gain
+            lead, _ = _silence_span(incoming, rate)
+            if fade_frames - lead < max(2, rate // 50):
+                return None
+            outgoing = restore.read(start, start + fade_frames)
+            fade_out, fade_in = _build_fades(
+                cfg.crossfade_curve, 'smart_crossfade', fade_frames - lead, 0.5
+            )
+            mixed = outgoing[lead:] * fade_out + incoming[lead:] * fade_in
+            if cfg.crossfade_agc:
+                _apply_agc(
+                    mixed, outgoing[lead:], incoming[lead:], fade_out, fade_in, rate
+                )
+            tail.append(outgoing[:lead])
+            tail.append(_limit_samples(mixed, rate))
+        elif transition is not None:
+            edge = min(fade_frames, track_end - start, round(rate * 0.06))
+            original = restore.read(start, start + edge)
+            rendered = transition.samples[:edge]
+            if edge >= 2 and np.max(np.abs(original[:8] - rendered[:8])) > 0.001:
+                t = np.linspace(0, 1, edge, dtype=np.float32)[:, None]
+                weight = t * t * (3 - 2 * t)
+                tail.append(original * (1 - weight) + rendered * weight)
+                tail.append(
+                    transition.samples.view(edge, fade_frames)
+                    if isinstance(transition.samples, PcmBuffer)
+                    else transition.samples[edge:]
+                )
+            else:
+                tail.append(transition.samples)
         tail.append(
             following.samples.view(fade_frames, len(following.samples))
             if isinstance(following.samples, PcmBuffer)
             else following.samples[fade_frames:],
             next_gain,
         )
-        base = timeline
-        if base is None:
-            base = PcmTimeline(2)
-            prepared = self.convertBuffer(
-                PreparedAudioBuffer(source, rate, source.shape[1]), rate
-            )
-            base.append(prepared.samples, gain)
         with self._lock:
             if (
                 seq != self._producer_seq
                 or source is not self.samples
                 or timeline is not self._timeline
+                or origin != self._track_origin
                 or self.current_index + self._BLOCK_SIZE * 2 >= start
             ):
                 return None
-            restore = base.slice(start, track_end)
             self._queued_restore = restore
             self._queued_start = start
             base.replaceFrom(start, tail)
@@ -606,6 +656,8 @@ class AudioPlayer(QObject):
             for item in self._audio_queue.queue:
                 if item is None or frontier + item[1] > guard:
                     break
+                if item[2] is None:
+                    item = (item[0], item[1], self.loudness_gain)
                 kept.append(item)
                 frontier += item[1]
             self._audio_queue.queue.clear()
@@ -671,6 +723,7 @@ class AudioPlayer(QObject):
     ) -> tuple[int, int]:
         with self._lock:
             self._track_origin = origin
+            self._track_transition_end = transition_end
             self._track_frames = frames
             self._queued_restore = None
             self.loudness_gain = gain
@@ -726,6 +779,7 @@ class AudioPlayer(QObject):
             self._timeline = None
             self._queued_restore = None
             self._track_origin = 0
+            self._track_transition_end = 0
             self._track_frames = None
             self.sample_rate = sample_rate
             self.setEqualizer()

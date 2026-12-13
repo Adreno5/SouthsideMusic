@@ -987,24 +987,16 @@ TRANSLATIONS: dict[str, list[str]] = {
         '匹配交叉淡化速度',
     ],
     'setting_page.crossfade_tempo_match_description': [
-        'use detected BPM to ease tempo differences between songs',
-        '使用检测到的 BPM 平滑两首歌曲的速度差异',
-    ],
-    'setting_page.crossfade_key_match': [
-        'Analyze Musical Key',
-        '分析音乐调性',
-    ],
-    'setting_page.crossfade_key_match_description': [
-        'detect Camelot keys and report harmonic compatibility',
-        '检测 Camelot 调性并报告和声兼容度',
+        'align beats and ease small tempo differences when both tracks have a clear pulse',
+        '两首歌的节拍都清晰时对齐鼓点，只微调接近的速度',
     ],
     'setting_page.crossfade_agc': [
         'Crossfade Gain Compensation',
         '交叉淡化增益补偿',
     ],
     'setting_page.crossfade_agc_description': [
-        'raise a pronounced RMS dip in the mixed transition',
-        '补偿混合过渡中明显的 RMS 音量凹陷',
+        'smooth local volume dips and swells without boosting the entire transition',
+        '只修正交接处的音量起伏，不整体放大过渡段',
     ],
     'setting_page.playback_pitch': ['Playback Pitch', '播放音调'],
     'setting_page.playback_speed': ['Playback Speed', '播放速度'],

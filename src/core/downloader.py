@@ -4,6 +4,7 @@ import math
 import os
 
 import threading
+import time
 from typing import Callable, Dict, Optional
 from core.config import cfg
 
@@ -11,6 +12,23 @@ from PySide6.QtCore import QObject, Signal
 import shiboken6
 from services.events import Events, event_bus
 import requests
+
+
+def throttledProgress(emit: Callable[[float], None]) -> Callable[[float], None]:
+    next_update = 0.0
+    last_progress = 0.0
+
+    def report(progress: float) -> None:
+        nonlocal next_update, last_progress
+        progress = min(1.0, progress)
+        now = time.monotonic()
+        if progress <= last_progress or (progress < 1.0 and now < next_update):
+            return
+        next_update = now + 0.05
+        last_progress = progress
+        emit(progress)
+
+    return report
 
 
 class DownloadingManager(QObject):
@@ -30,14 +48,6 @@ class DownloadingManager(QObject):
         self.url = url
         self.headers = headers.copy() if headers else {}
         self.data = data
-        self._worker = _DownloadWorker(
-            self.url,
-            self.headers,
-            self.data,
-            int(cfg.download_concurrent_threads),
-            4096,
-            self.receiveProgress.emit,
-        )
         self._thread: threading.Thread | None = None
         self.receiveProgress.connect(self.progress)
         self.workerFinished.connect(self._finish_download)
@@ -48,7 +58,10 @@ class DownloadingManager(QObject):
         self._thread.start()
 
     def _run(self) -> None:
-        self.workerFinished.emit(self._worker.run())
+        data = downloadBytes(
+            self.url, self.headers, self.data, self.receiveProgress.emit
+        )
+        self.workerFinished.emit(data)
 
     def progress(self, progress: float):
         event_bus.emit(Events.UPDATE_LOADING_PROGRESS, max(0.0, min(1.0, progress)))
@@ -58,6 +71,17 @@ class DownloadingManager(QObject):
             event_bus.emit(Events.UPDATE_LOADING_PROGRESS, 1.0)
         event_bus.emit(Events.STOP_PROGRESS_LOADING)
         self.downloadFinished.emit(data)
+
+
+def downloadBytes(
+    url: str,
+    headers: dict,
+    data: dict | None,
+    progress: Callable[[float], None],
+) -> bytes:
+    return _DownloadWorker(
+        url, headers, data, int(cfg.download_concurrent_threads), 4096, progress
+    ).run()
 
 
 class _DownloadWorker:
@@ -75,7 +99,7 @@ class _DownloadWorker:
         self.data = data
         self.max_chunk_threads = max_chunk_threads
         self.min_chunk_size = min_chunk_size
-        self.progress = progress
+        self.progress = throttledProgress(progress)
 
     def run(self) -> bytes:
         try:
@@ -140,11 +164,11 @@ class _DownloadWorker:
         progress_by_chunk = [0] * len(ranges)
         progress_lock = threading.Lock()
 
-        def on_chunk_progress(index: int, bytes_downloaded: int):
+        def on_chunk_progress(index: int, bytes_downloaded: int) -> None:
             with progress_lock:
                 progress_by_chunk[index] = bytes_downloaded
                 downloaded = sum(progress_by_chunk)
-            self.progress(downloaded / total_length)
+                self.progress(downloaded / total_length)
 
         with ThreadPoolExecutor(max_workers=len(ranges)) as executor:
             futures = {
@@ -265,11 +289,13 @@ def asyncTask(
 
     manager = TaskManager(task, args, parent)
 
-    def __finish():
+    def __finish() -> None:
         def _apply_finish() -> None:
-            if finished:
-                finished()
-            event_bus.emit(Events.STOP_INTER_LOADING)
+            try:
+                if finished and (parent is None or shiboken6.isValid(parent)):
+                    finished()
+            finally:
+                event_bus.emit(Events.STOP_INTER_LOADING)
 
         ctx = getattr(parent, 'ctx', None)
         if ctx is not None:

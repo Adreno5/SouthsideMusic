@@ -279,19 +279,18 @@ def _crossfade(payload: dict[str, Any]) -> dict[str, Any]:
     info = getCrossfade(
         _segment('current'),
         _segment('next'),
-        float(payload.get('crossfade_seconds', 0.0)),
-        float(payload.get('strength', 1.0)),
+        crossfade_strength=float(payload.get('strength', 1.0)),
         current_song_id=payload.get('current_song_id'),
         next_song_id=payload.get('next_song_id'),
         max_duration=float(payload.get('max_duration', 24.0)),
         curve=str(payload.get('curve', 'equal_power')),
-        bpm_window=float(payload.get('bpm_window', 15.0)),
+        bpm_window=round(float(payload.get('bpm_window', 15))),
         tempo_match=bool(payload.get('tempo_match', True)),
-        key_match=bool(payload.get('key_match', True)),
         agc=bool(payload.get('agc', True)),
         current_duration_seconds=payload.get('current_duration_seconds'),
         current_gain=float(payload.get('current_gain', 1.0)),
         next_gain=float(payload.get('next_gain', 1.0)),
+        output_rate=payload.get('output_rate'),
     )
     samples = np.ascontiguousarray(info.samples, dtype=np.float32)
     return {
@@ -304,9 +303,6 @@ def _crossfade(payload: dict[str, Any]) -> dict[str, Any]:
         'samples_shape': tuple(int(value) for value in samples.shape),
         'target_speed': info.target_speed,
         'ending_type': info.ending_type,
-        'current_key': info.current_key,
-        'next_key': info.next_key,
-        'key_compatibility': info.key_compatibility,
         'fade_out_profile': info.fade_out_profile,
         'fade_in_profile': info.fade_in_profile,
         'transition_type': info.transition_type,

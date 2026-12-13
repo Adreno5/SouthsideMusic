@@ -36,6 +36,7 @@ class PreloadRaceTests(unittest.TestCase):
         self.tasks: Queue[tuple[Callable[..., None], tuple[Any, ...]]] = Queue()
         self.manager.ctx = SimpleNamespace(
             player=None,
+            main_window=None,
             lock=None,
             favs=[],
             setting_page=None,
@@ -171,6 +172,91 @@ class PreloadRaceTests(unittest.TestCase):
         self._applyTasks()
         self.assertIs(self.manager.crossfade_info, self.crossfade)
 
+    def _finishStreamBeforePublishingPreload(self) -> None:
+        self.manager.ctx.player = SimpleNamespace(
+            sample_rate=8000, loudness_gain=0.75, getLength=lambda: 41.0
+        )
+        self.manager.current_song_audio = None
+        self.manager.preloadNextSong()
+        self._joinWorkers()
+        self.manager._stream_analysis_tail = np.full((8000, 2), 0.25, np.float32)
+        fn, args = self.tasks.get_nowait()
+        fn(*args)
+        self._joinWorkers()
+
+    def testStreamCompletedAfterPreloadAnalysisUsesActualTail(self) -> None:
+        self._finishStreamBeforePublishingPreload()
+        self.assertEqual(self.queued, [])
+        self._applyTasks()
+        self.assertIs(self.manager.crossfade_info, self.crossfade)
+        self.assertEqual(self.queued, [self.manager.next_song_selection])
+        analyze = self.manager._computeCrossfadeInfoInWorker
+        analyze.assert_called_once()
+        tail = analyze.call_args.args[0]
+        self.assertEqual(tail.frame_rate, 8000)
+        self.assertEqual(tail.channels, 2)
+        np.testing.assert_array_equal(np.frombuffer(tail.raw_data, '<i4'), 2**29)
+        self.assertEqual(analyze.call_args.args[-4:], (41.0, 0.75, 0.5, 8000))
+
+    def testPreloadWaitsForActiveStreamTailBeforeQueueing(self) -> None:
+        player = SimpleNamespace(
+            sample_rate=8000,
+            loudness_gain=0.75,
+            getLength=lambda: 41.0,
+            _growing_file_path='stream.part',
+        )
+        self.manager.ctx.player = player
+        self.manager.current_song_audio = None
+        self.manager.preloadNextSong()
+        self._joinWorkers()
+        fn, args = self.tasks.get_nowait()
+        fn(*args)
+        self.assertEqual(self.queued, [])
+        self.manager._stream_analysis_tail = np.full((8000, 2), 0.25, np.float32)
+        player._growing_file_path = None
+        self.manager._queueStreamCrossfade(self.manager.next_song_selection)
+        self._joinWorkers()
+        self._applyTasks()
+        self.assertIs(self.manager.crossfade_info, self.crossfade)
+        self.assertEqual(self.queued, [self.manager.next_song_selection])
+
+    def testMissingStreamTailStillQueuesNextSong(self) -> None:
+        self.manager.ctx.player = SimpleNamespace(
+            sample_rate=8000,
+            loudness_gain=0.75,
+            getLength=lambda: 41.0,
+            _growing_file_path=None,
+        )
+        self.manager.next_song_audio = self.audio
+        self.manager.next_song_selection = self.manager.getNextSelection(
+            self.manager.play_mode, reserve=False
+        )
+        self.manager._queueStreamCrossfade(self.manager.next_song_selection)
+        self.assertEqual(self.queued, [self.manager.next_song_selection])
+        self.manager._computeCrossfadeInfoInWorker.assert_not_called()
+
+    def testCancelledStreamCrossfadeIsDiscarded(self) -> None:
+        self._finishStreamBeforePublishingPreload()
+        self.manager.clearPreload()
+        self._applyTasks()
+        self.assertIsNone(self.manager.crossfade_info)
+        self.assertEqual(self.queued, [])
+
+    def testDisabledStreamCrossfadeQueuesWithoutAnalysis(self) -> None:
+        with patch.object(cfg, 'enable_crossfade', False):
+            self._finishStreamBeforePublishingPreload()
+            self._applyTasks()
+        self.manager._computeCrossfadeInfoInWorker.assert_not_called()
+        self.assertEqual(self.queued, [self.manager.next_song_selection])
+
+    def testStreamAnalysisFailureStillQueuesNextSong(self) -> None:
+        self.manager._computeCrossfadeInfoInWorker.side_effect = ValueError('bad PCM')
+        with self.assertLogs('core.playing_manager', level='ERROR'):
+            self._finishStreamBeforePublishingPreload()
+        self._applyTasks()
+        self.assertIsNone(self.manager.crossfade_info)
+        self.assertEqual(self.queued, [self.manager.next_song_selection])
+
     def testNewerPreloadReplacesOlderResultForSameSelection(self) -> None:
         self.manager.preloadNextSong()
         self._joinWorkers()
@@ -201,6 +287,61 @@ class PreloadRaceTests(unittest.TestCase):
         self.assertIsNone(self.manager._preload_download_song_id)
         self.assertTrue(self.manager.preloaded)
         self.assertEqual(self.queued, [self.manager.next_song_selection])
+
+    def testCacheWriteFinishingAfterCancellationCannotPublish(self) -> None:
+        gui = threading.get_ident()
+
+        def save(data: bytes, directory: str) -> str:
+            self.assertNotEqual(threading.get_ident(), gui)
+            self.ready.set()
+            self.assertTrue(self.resume.wait(5))
+            return 'new-hash'
+
+        def runTask(
+            fn: Callable, args: tuple, parent: Any, done: Callable[[], None]
+        ) -> None:
+            def prepare() -> None:
+                fn(*args)
+                self.tasks.put((done, ()))
+
+            threading.Thread(target=prepare, daemon=True).start()
+
+        with (
+            patch('core.playing_manager.getBackend') as backend,
+            patch('core.playing_manager.event_bus.emit'),
+            patch('core.playing_manager.asyncTask', side_effect=runTask),
+            patch('core.playing_manager.downloadBytes', return_value=b'audio'),
+            patch('core.playing_manager.storeCacheFile', side_effect=save),
+            patch.object(self.next_song, 'applyCacheHashes') as publish,
+        ):
+            backend.return_value.getTrackAudio.return_value.url = 'offline'
+            for change in ('quality', 'song', 'cancel', 'none'):
+                self.ready.clear()
+                self.resume.clear()
+                finished = Mock()
+                self.manager._downloadStorableMissingAssets(
+                    self.next_song,
+                    False,
+                    True,
+                    finished,
+                    preload_seq=self.manager._preload_download_seq,
+                )
+                self.assertTrue(self.ready.wait(3))
+                if change == 'quality':
+                    self.manager._request_br += 1
+                elif change == 'song':
+                    self.manager._play_seq += 1
+                elif change == 'cancel':
+                    self.manager.clearPreload()
+                self.resume.set()
+                self._joinWorkers()
+                publish.assert_not_called()
+                self._applyTasks()
+                finished.assert_called_once_with(change == 'none')
+                if change == 'none':
+                    publish.assert_called_once_with('', 'new-hash')
+                else:
+                    publish.assert_not_called()
 
     def testCancelledDownloadCannotStartPreloadOrClearNewDownload(self) -> None:
         with (

@@ -5,7 +5,6 @@ import random
 import sys
 
 import numpy as np
-from matplotlib import pyplot as plt
 from pydub import AudioSegment
 
 sys.path.insert(
@@ -67,7 +66,14 @@ def crossfade(
     current: AudioSegment, following: AudioSegment, seconds: float, strength: float
 ) -> CrossFadeInfo:
     try:
-        return getCrossfade(current, following, seconds, strength, key_match=True)
+        return getCrossfade(
+            current,
+            following,
+            crossfade_strength=strength,
+            max_duration=seconds,
+            curve='smart',
+            agc=True,
+        )
     except Exception as error:
         raise SystemExit(f'crossfade analysis failed: {error}') from error
 
@@ -131,6 +137,8 @@ def plotEnvelope(
 
 
 def style() -> None:
+    from matplotlib import pyplot as plt
+
     plt.style.use('dark_background')
     plt.rcParams.update({
         'figure.facecolor': BG,
@@ -153,6 +161,8 @@ def legend(ax) -> None:
 
 
 def save(fig, name: str) -> str:
+    from matplotlib import pyplot as plt
+
     os.makedirs(OUT_DIR, exist_ok=True)
     path = os.path.join(OUT_DIR, name)
     fig.savefig(path, facecolor=BG, bbox_inches='tight')

@@ -11,16 +11,18 @@ from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 
-from PySide6.QtCore import QCoreApplication, QEvent, Qt
+from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QPointF, Qt
+from PySide6.QtGui import QImage, QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QWidget
 from qfluentwidgets import CardWidget
 
 from core.app_context import AppContext
-from core.config import Config, _configToJsonObject, cfg
+from core.config import Config, _applyConfigJsonObject, _configToJsonObject, cfg
 from core.i18n import setLanguage, tr
 from core.whisper_lyrics import WHISPER_MODELS, getWhisperModel
 from services.events import Events, event_bus
+from views.number_viewer import SettableNumberViewer
 from views.setting_page import SettingPage
 
 
@@ -520,6 +522,13 @@ class SettingPageTests(unittest.TestCase):
         self.assertEqual(group.objectName(), 'setting_page.group_experimental')
         self.assertNotEqual(group, self.page.options_widget)
 
+    def test_crossfade_legacy_key_matching_is_ignored(self) -> None:
+        _applyConfigJsonObject({'crossfade_key_match': True})
+        self.assertFalse(hasattr(cfg, 'crossfade_key_match'))
+        self.assertNotIn('crossfade_key_match', _configToJsonObject())
+        self.page.search_input.setText('调性')
+        self.assertTrue(self.page.no_results_label.isVisible())
+
     def test_search_filters_names_and_hides_empty_groups(self) -> None:
         self.page.search_input.setText('输出设备')
         self.assertTrue(self._card('setting_page.output_device').isVisible())
@@ -628,6 +637,40 @@ class SettingPageTests(unittest.TestCase):
             scrollbar._timer._tick(0.02)
             scrollbar._tick(0.02)
         self.assertEqual(self.page.scroller.verticalScrollBar().value(), 0)
+
+    def test_duration_has_transparent_background_and_redraws_on_wheel(self) -> None:
+        self.page.search_input.setText(tr('setting_page.scroll_duration'))
+        card = self._card('setting_page.scroll_duration')
+        box = card.findChild(SettableNumberViewer)
+        self.assertTrue(box.isVisible())
+        with patch('core.smooth.perf_counter_ns', return_value=0) as clock:
+            box.setValue(500)
+            box.updateDatas(0)
+            clock.return_value = 1_000_000_000
+            box.resize(box.sizeHint())
+            before = QImage(box.size(), QImage.Format.Format_ARGB32)
+            before.fill(Qt.GlobalColor.transparent)
+            after = before.copy()
+            box.render(before, renderFlags=QWidget.RenderFlag(0))
+            self.assertEqual(before.pixelColor(0, 0).alpha(), 0)
+            self.assertNotEqual(before, after)
+
+            wheel = QWheelEvent(
+                QPointF(),
+                QPointF(),
+                QPoint(),
+                QPoint(0, 120),
+                Qt.MouseButton.NoButton,
+                Qt.KeyboardModifier.NoModifier,
+                Qt.ScrollPhase.ScrollUpdate,
+                False,
+            )
+            self._app.sendEvent(box, wheel)
+            box.updateDatas(0)
+            clock.return_value = 2_000_000_000
+            box.render(after, renderFlags=QWidget.RenderFlag(0))
+            self.assertEqual(cfg.scroll_duration, 550)
+            self.assertNotEqual(before, after)
 
     def test_animation_mode_stays_hidden_when_searching(self) -> None:
         self.page.search_input.setText(tr('setting_page.animations'))

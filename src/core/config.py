@@ -39,6 +39,7 @@ def _configToJsonObject() -> dict[str, Any]:
         if isinstance(song, SongStorable)
     ]
     data.pop('last_playing_song', None)
+    data.pop('crossfade_key_match', None)
     return data
 
 
@@ -138,7 +139,6 @@ class Config:
     crossfade_curve: str = 'smart'
     crossfade_max_duration: float = 24.0
     crossfade_tempo_match: bool = True
-    crossfade_key_match: bool = True
     crossfade_bpm_window: int = 15
     crossfade_agc: bool = True
 
@@ -502,6 +502,7 @@ def _applyConfigJsonObject(data: dict[str, Any]) -> None:
     )
 
     data['eq_bands'] = _normalizeEQBands(data.get('eq_bands'))
+    data.pop('crossfade_key_match', None)
 
     providers = data.get('llm_providers')
     if isinstance(providers, list):

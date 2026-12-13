@@ -158,11 +158,102 @@ def checkQualitySync(max_br: int, stale: bool = False) -> None:
             player.shutdown()
 
 
+def checkOverlappingTransitions() -> None:
+    with patch('core.audio_player.sd.OutputStream', OutputStream):
+        player = AudioPlayer(devices=[DevicesInfo('Test', 0)])
+        player._startProducer = lambda: None
+        try:
+            rate = 16000
+            first = PreparedAudioBuffer(
+                np.full((rate * 10, 2), 0.6, np.float32), rate, 2
+            )
+            second = PreparedAudioBuffer(
+                np.full((rate * 10, 2), 0.4, np.float32), rate, 2
+            )
+            intro = np.linspace(-0.6, -0.2, rate * 10, dtype=np.float32)
+            intro[: rate // 4] = 0
+            third = PreparedAudioBuffer(np.repeat(intro[:, None], 2, axis=1), rate, 2)
+            mix = np.linspace(0.6, 0.2, rate * 8, dtype=np.float32)
+            transition = PreparedAudioBuffer(
+                np.repeat(mix[:, None], 2, axis=1), rate, 2
+            )
+            player.loadPrepared(first)
+            assert player.queueNext(2, transition, second, 0.5) == (rate * 2, rate * 10)
+            player.current_index = rate * 2 + 2048
+            player.beginQueuedTrack(rate * 2, rate * 10, 0.5, rate * 10)
+            assert player.queueNext(0, transition, third, 0.5) is None
+            assert player.queueNext(2, transition, third, 0.5) == (rate * 10, rate * 12)
+            np.testing.assert_array_equal(
+                player._readSamples(rate * 2, rate * 10), transition.samples
+            )
+            shortened = player._readSamples(rate * 10, rate * 12)
+            np.testing.assert_allclose(shortened[: rate // 4], 0.2)
+            np.testing.assert_allclose(shortened[-1], intro[rate * 2 - 1] * 0.5)
+            np.testing.assert_array_equal(
+                player._readSamples(rate * 12, rate * 20),
+                third.samples[rate * 2 :] * 0.5,
+            )
+            assert player.cancelQueuedTrack()
+            assert player._sampleCount() == rate * 12
+            np.testing.assert_allclose(player._readSamples(rate * 10, rate * 12), 0.2)
+            player.loadPrepared(first)
+            player.setGain(1.0)
+            assert player.queueNext(2, transition, second, 0.5) == (rate * 2, rate * 10)
+            assert player.cancelQueuedTrack()
+            player.current_index = rate * 7
+            late = player.queueNext(2, transition, third, 0.5)
+            assert late is not None
+            start, end = late
+            assert player.current_index < start < rate * 9
+            assert end == rate * 10
+            np.testing.assert_allclose(player._readSamples(start - 1, start + 1), 0.6)
+            np.testing.assert_allclose(
+                player._readSamples(end - 1, end + 1),
+                third.samples[end - start - 1 : end - start + 1] * 0.5,
+            )
+        finally:
+            player.shutdown()
+
+
+def checkGainChange() -> None:
+    with patch('core.audio_player.sd.OutputStream', OutputStream):
+        player = AudioPlayer(devices=[DevicesInfo('Test', 0)])
+        player._startProducer = lambda: None
+        try:
+            rate = 16000
+            first = PreparedAudioBuffer(
+                np.full((rate * 4, 2), 0.6, np.float32), rate, 2
+            )
+            second = PreparedAudioBuffer(
+                np.full((rate * 4, 2), 0.2, np.float32), rate, 2
+            )
+            mix = np.linspace(0.6, 0.2, rate * 2, dtype=np.float32)
+            transition = PreparedAudioBuffer(
+                np.repeat(mix[:, None], 2, axis=1), rate, 2
+            )
+            transition.samples.flags.writeable = False
+            player.loadPrepared(first)
+            player.setGain(0.5)
+            player._audio_queue.put((first.samples[:2048], 2048, None))
+            assert player.queueNext(2, transition, second, 1.0) == (rate * 2, rate * 4)
+            player.setGain(0.8)
+            assert player._audio_queue.get_nowait()[2] == 0.5
+            rendered = player._readSamples(rate * 2 - 1, rate * 4 + 1)
+            np.testing.assert_allclose(rendered[:2], 0.3)
+            assert np.max(np.abs(np.diff(rendered[:, 0]))) < 0.001
+            np.testing.assert_array_equal(rendered[961:-1], transition.samples[960:])
+            np.testing.assert_allclose(rendered[-2:], 0.2)
+        finally:
+            player.shutdown()
+
+
 def main() -> None:
     app = QApplication.instance() or QApplication([])
     for max_br in (320000, 3200000, 4000000):
         checkQualitySync(max_br)
     checkQualitySync(320000, stale=True)
+    checkOverlappingTransitions()
+    checkGainChange()
     app.processEvents()
     print('Crossfade playback checks passed')
 

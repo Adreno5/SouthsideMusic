@@ -8,6 +8,7 @@ import threading
 import requests
 
 from core.deferred_writes import getDeferredWriter
+from core.image import submitImageTask
 from core.models import (
     DATA_DIR,
     LocalFolderInfo,
@@ -41,6 +42,7 @@ def _get_image_download_lock(song_id: str) -> threading.Lock:
 class FavoritesManager:
     def __init__(self) -> None:
         self._lock = threading.RLock()
+        self._save_lock = threading.Lock()
         self.folders: list[LocalFolderInfo] = []
 
     def load(self) -> None:
@@ -70,11 +72,13 @@ class FavoritesManager:
                 self.ensureFolderFirstImage(folder)
 
     def _save(self) -> None:
-        with self._lock:
-            data: list[dict] = []
-            for folder in self.folders:
-                songs = [song.toObject() for song in folder.songs]
-                data.append({'folder_name': folder.folder_name, 'songs': songs})
+        with self._save_lock:
+            with self._lock:
+                folders = [(f.folder_name, f.songs.copy()) for f in self.folders]
+            data = [
+                {'folder_name': name, 'songs': [song.toObject() for song in songs]}
+                for name, songs in folders
+            ]
             _write_raw(data)
 
     def _saveAsync(self) -> None:
@@ -119,12 +123,12 @@ class FavoritesManager:
         if not folder.songs:
             return
         storable = folder.songs[0]
-        thread = threading.Thread(
-            target=self._downloadFirstImage,
-            args=(folder.folder_name, storable),
-            daemon=True,
-        )
-        thread.start()
+
+        def download() -> None:
+            if folder.songs and folder.songs[0] is storable:
+                self._downloadFirstImage(folder.folder_name, storable)
+
+        submitImageTask(download)
 
     def _downloadFirstImage(self, folder_name: str, storable: SongStorable) -> None:
         if storable.imageCached():
@@ -140,6 +144,7 @@ class FavoritesManager:
                 from core.backend import getBackend
 
                 detail = getBackend().getTrackDetail(storable.id)
+                storable.ensureDetails(detail)
                 image_bytes = requests.get(detail.cover_url, timeout=(3.05, 8)).content
             except Exception:
                 _logger.exception(
@@ -150,7 +155,7 @@ class FavoritesManager:
 
             if not image_bytes:
                 return
-            storable._writeCache(image_bytes, IMAGE_DATA_DIR, 'image_cache_hash')
+            storable.cacheImage(image_bytes)
             self._saveAsync()
             event_bus.emitInMainThread(Events.IMAGE_ASSET_PERSISTED, storable)
         finally:

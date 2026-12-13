@@ -72,11 +72,17 @@ class EventBus:
         self.enabled = True
         self._main_dispatcher: _MainThreadDispatcher | None = None
         self._main_dispatcher_lock = threading.Lock()
+        
+        self.enable_logging = False
 
         self._logger = logging.getLogger('event_bus')
 
     def subscribe(self, event: Events, listener: Listener) -> None:
-        if self._logger.isEnabledFor(logging.INFO) and event not in _QUIET_EVENTS:
+        if (
+            self.enable_logging
+            and self._logger.isEnabledFor(logging.INFO)
+            and event not in _QUIET_EVENTS
+        ):
             self._logger.info(
                 'subscribing %s to %s.%s',
                 event,
@@ -93,7 +99,11 @@ class EventBus:
             self._snapshots.pop(event, None)
 
     def unsubscribe(self, event: Events, listener: Listener) -> None:
-        if self._logger.isEnabledFor(logging.INFO) and event not in _QUIET_EVENTS:
+        if (
+            self.enable_logging
+            and self._logger.isEnabledFor(logging.INFO)
+            and event not in _QUIET_EVENTS
+        ):
             self._logger.info(
                 'unsubscribing %s from %s',
                 event,

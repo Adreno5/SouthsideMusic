@@ -185,7 +185,6 @@ class AudioMemoryTests(unittest.TestCase):
         self.addCleanup(manager._ft_worker.shutdown)
         manager._logger = Mock()
         manager.ctx = SimpleNamespace(player=SimpleNamespace(sample_rate=rate))
-        manager._lyricCrossfadeSeconds = Mock(return_value=4.0)
         manager._computeCrossfadeInfoInWorker = Mock(return_value=None)
         with (
             patch.object(cfg, 'enable_crossfade', True),
@@ -194,14 +193,12 @@ class AudioMemoryTests(unittest.TestCase):
             patch.object(cfg, 'crossfade_curve', 'equal_power'),
             patch.object(cfg, 'crossfade_bpm_window', 15),
             patch.object(cfg, 'crossfade_tempo_match', False),
-            patch.object(cfg, 'crossfade_key_match', False),
             patch.object(cfg, 'crossfade_agc', False),
         ):
             expected = getCrossfade(
                 normal,
                 normal,
-                4.0,
-                0.5,
+                crossfade_strength=0.5,
                 tempo_match=False,
                 current_gain=0.8,
                 next_gain=0.6,
@@ -224,7 +221,7 @@ class AudioMemoryTests(unittest.TestCase):
             worker_args = manager._computeCrossfadeInfoInWorker.call_args.args
             self.assertEqual(len(worker_args[0]), 30000)
             self.assertEqual(len(worker_args[1]), 30000)
-            self.assertEqual(worker_args[5], 40.0)
+            self.assertEqual(worker_args[4], 40.0)
         app.processEvents()
 
     def testResamplingAcrossChunkBoundaries(self) -> None:

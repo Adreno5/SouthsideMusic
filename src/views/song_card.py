@@ -46,7 +46,6 @@ from qfluentwidgets import (
 
 from core.cache_cleanup import touchCacheFile
 from core.models import (
-    IMAGE_DATA_DIR,
     MUSIC_DATA_DIR,
     CloudFolderInfo,
     SearchSongInfo,
@@ -56,7 +55,7 @@ from core.models import (
     getCachedHashes,
 )
 from core.icons import bindIcon, getQIcon
-from core.image import loadImageFromBytes
+from core.image import loadImageFromBytes, submitImageTask
 from core.downloader import (
     asyncTask,
 )
@@ -370,6 +369,7 @@ class SearchSongCard(QWidget):
                 return
             favorites_manager.addFolder(folder_name)
 
+        cached = getCachedHashes(song_id)
         storable = SongStorable(
             info=SongInfo(
                 name=self.info.name,
@@ -379,8 +379,8 @@ class SearchSongCard(QWidget):
                 duration=self.info.duration,
             ),
             image=None,
-            image_cache_hash=getCachedHashes(song_id).get('image_cache_hash', ''),
-            content_cache_hash=getCachedHashes(song_id).get('content_cache_hash', ''),
+            image_cache_hash=cached.get('image_cache_hash', ''),
+            content_cache_hash=cached.get('content_cache_hash', ''),
         )
         if not favorites_manager.addSong(folder_name, storable):
             InfoBar.warning(
@@ -409,19 +409,22 @@ class SearchSongCard(QWidget):
         )
 
     def loadDetailAndImage(self) -> None:
-        if self._released:
+        if self.load or self._released:
             return
         self.load = True
         card_ref = weakref.ref(self)
         info_id = str(self.info.id)
+        album_cover = self.info.album.cover_url
         ctx = self.ctx
         target = self.img_label.size()
 
-        def _do():
+        def _do() -> None:
+            card = card_ref()
+            if card is None or card._released:
+                return
             try:
-                detail = getBackend().getTrackDetail(info_id)
-                img_url = detail.cover_url
-                img_bytes = requests.get(img_url, timeout=30).content
+                img_url = album_cover or getBackend().getTrackDetail(info_id).cover_url
+                img_bytes = requests.get(img_url, timeout=(3.05, 8)).content
                 image = loadImageFromBytes(img_bytes, target)
             except Exception as error:
                 logging.getLogger(__name__).warning(
@@ -432,12 +435,12 @@ class SearchSongCard(QWidget):
 
         def _applyImage(img_url: str, image: QImage) -> None:
             card = card_ref()
-            if card is None or card._released:
+            if card is None or card._released or not isValid(card):
                 return
             card.detail.image_url = img_url
             card.imageLoaded.emit(img_url, image)
 
-        asyncTask(_do, (), self._mwindow)
+        submitImageTask(_do)
 
     def onImageLoaded(self, image_url: str, image: QImage) -> None:
         if self._released:
@@ -655,8 +658,9 @@ class _SongCardItem(QWidget):
                 return
             try:
                 detail = getBackend().getTrackDetail(storable.id)
+                storable.ensureDetails(detail)
                 image_url = detail.cover_url
-                image_bytes = requests.get(image_url, timeout=30).content
+                image_bytes = requests.get(image_url, timeout=(3.05, 8)).content
             except Exception as e:
                 self._logger.warning(
                     f'failed to auto-download image for {storable.id}: {e}'
@@ -665,7 +669,7 @@ class _SongCardItem(QWidget):
 
             if not image_bytes:
                 return
-            storable._writeCache(image_bytes, IMAGE_DATA_DIR, 'image_cache_hash')
+            storable.cacheImage(image_bytes)
             favorites_manager._saveAsync()
             event_bus.emitInMainThread(Events.IMAGE_ASSET_PERSISTED, storable)
         finally:
@@ -721,7 +725,7 @@ class _SongCardItem(QWidget):
                 QPixmapCache.insert(cache_key, pixmap)
             card.img_label.setPixmap(pixmap)
 
-        threading.Thread(target=_decode, daemon=True).start()
+        submitImageTask(_decode)
 
     def mousePressEvent(self, event: QMouseEvent):
         if event.button() == Qt.MouseButton.LeftButton:

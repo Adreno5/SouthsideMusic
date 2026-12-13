@@ -8,11 +8,12 @@ import logging
 import os
 from dataclasses import dataclass
 from enum import Enum
-from math import pi, sqrt
+from math import ceil, gcd, pi
 
 import numpy as np
 from pydub import AudioSegment
 
+from core.audio_decode import FileAudioSegment
 from core.beat import BeatDetector
 from core.wsola import WsolaStretcher
 
@@ -23,9 +24,6 @@ _SILENCE_FLOOR_DB = -45.0
 _SILENCE_ABS_LEVEL = 1e-4
 _BODY_LEVEL = 0.35
 _LIVE_HF_RATIO = 0.35
-_SMART_TILT = 1.5
-_ABRUPT_TILT = 2.0
-_MAX_LEAD_COVER_SECONDS = 6.0
 
 _PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
 _CROSSFADE_CACHE_DIR = os.path.join(_PROJECT_ROOT, 'data', 'crossfade_cache')
@@ -48,9 +46,6 @@ class CrossFadeInfo:
     samples: np.ndarray
     target_speed: float = 1.0
     ending_type: str = ''
-    current_key: str = ''
-    next_key: str = ''
-    key_compatibility: float = 0.0
     fade_out_profile: tuple[float, ...] = ()
     fade_in_profile: tuple[float, ...] = ()
     transition_type: str = 'smart_crossfade'
@@ -70,9 +65,6 @@ class CrossFadeInfo:
             f'samples_peak={peak:.4f}',
             f'target_speed={self.target_speed:.4f}',
             f'ending_type={self.ending_type or None}',
-            f'current_key={self.current_key or None}',
-            f'next_key={self.next_key or None}',
-            f'key_compatibility={self.key_compatibility:.3f}',
             f'transition_type={self.transition_type}',
             f'timbre_similarity={self.timbre_similarity:.3f}',
             f'beat_phase={self.beat_phase:.3f}',
@@ -91,9 +83,6 @@ class CrossFadeInfo:
             'samples_shape': list(self.samples.shape),
             'target_speed': self.target_speed,
             'ending_type': self.ending_type,
-            'current_key': self.current_key,
-            'next_key': self.next_key,
-            'key_compatibility': self.key_compatibility,
             'fade_out_profile': list(self.fade_out_profile),
             'fade_in_profile': list(self.fade_in_profile),
             'transition_type': self.transition_type,
@@ -115,9 +104,6 @@ class CrossFadeInfo:
             samples=samples,
             target_speed=d.get('target_speed', 1.0),
             ending_type=d.get('ending_type', ''),
-            current_key=d.get('current_key', ''),
-            next_key=d.get('next_key', ''),
-            key_compatibility=d.get('key_compatibility', 0.0),
             fade_out_profile=tuple(float(v) for v in d.get('fade_out_profile', ())),
             fade_in_profile=tuple(float(v) for v in d.get('fade_in_profile', ())),
             transition_type=d.get('transition_type', 'smart_crossfade'),
@@ -159,109 +145,19 @@ class CrossFadeInfo:
             return None
 
 
-_CAMELOT_MAP: dict[str, str] = {
-    'C': '8B',
-    'B#': '8B',
-    'G': '9B',
-    'D': '10B',
-    'A': '11B',
-    'E': '12B',
-    'B': '1B',
-    'Cb': '1B',
-    'F#': '2B',
-    'Gb': '2B',
-    'C#': '3B',
-    'Db': '3B',
-    'G#': '4B',
-    'Ab': '4B',
-    'D#': '5B',
-    'Eb': '5B',
-    'A#': '6B',
-    'Bb': '6B',
-    'F': '7B',
-    'Am': '8A',
-    'Em': '9A',
-    'Bm': '10A',
-    'F#m': '11A',
-    'Gbm': '11A',
-    'C#m': '12A',
-    'Dbm': '12A',
-    'G#m': '1A',
-    'Abm': '1A',
-    'D#m': '2A',
-    'Ebm': '2A',
-    'A#m': '3A',
-    'Bbm': '3A',
-    'Fm': '4A',
-    'Cm': '5A',
-    'Gm': '6A',
-    'Dm': '7A',
-}
-
-_KS_PROFILES_MAJOR = np.array([
-    6.35,
-    2.23,
-    3.48,
-    2.33,
-    4.38,
-    4.09,
-    2.52,
-    5.19,
-    2.39,
-    3.66,
-    2.29,
-    2.88,
-])
-_KS_PROFILES_MINOR = np.array([
-    6.33,
-    2.68,
-    3.52,
-    5.38,
-    2.60,
-    3.53,
-    2.54,
-    4.75,
-    3.98,
-    2.69,
-    3.34,
-    3.17,
-])
-
-_NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B']
-
-_CHROMA_HOP = 2048
-_CHROMA_FFT = _CHROMA_HOP * 2
-_CHROMA_LOW_HZ = 55.0
-_CHROMA_HIGH_HZ = 4000.0
-_CHROMA_BASS_LOW_HZ = 55.0
-_CHROMA_BASS_HIGH_HZ = 250.0
-_CHROMA_GATE = 0.2
-_KEY_WINDOW_SECONDS = 12.0
-_KEY_SEGMENT_SECONDS = 5.0
-_KEY_SEGMENT_STEP_SECONDS = 2.5
-_KEY_FOCUS_FLOOR = 0.5
-_KEY_BASS_WEIGHT = 0.4
-_KEY_MARGIN_SPREAD = 0.15
-
-_KEY_PROFILES = np.vstack((
-    np.stack([np.roll(_KS_PROFILES_MAJOR, shift) for shift in range(12)]),
-    np.stack([np.roll(_KS_PROFILES_MINOR, shift) for shift in range(12)]),
-)).astype(np.float64)
-_KEY_PROFILES_CENTERED = _KEY_PROFILES - _KEY_PROFILES.mean(axis=1, keepdims=True)
-_KEY_PROFILE_NORMS = np.maximum(np.linalg.norm(_KEY_PROFILES_CENTERED, axis=1), 1e-9)
-
-
 def _block_rms(
     samples: np.ndarray,
     sample_rate: int,
     block_ms: int = _ANALYSIS_BLOCK_MS,
 ) -> tuple[np.ndarray, int]:
     block = max(1, int(round(sample_rate * block_ms / 1000.0)))
-    usable = len(samples) // block
-    if usable <= 0:
+    if not len(samples):
         return np.zeros(0, dtype=np.float32), block
-    frames = samples[-usable * block :].reshape(usable, block, -1)
+    whole, remainder = divmod(len(samples), block)
+    frames = samples[: whole * block].reshape(whole, block, samples.shape[1])
     rms = np.sqrt(np.mean(frames * frames, axis=(1, 2)))
+    if remainder:
+        rms = np.append(rms, np.sqrt(np.mean(np.square(samples[-remainder:]))))
     return rms.astype(np.float32, copy=False), block
 
 
@@ -276,15 +172,14 @@ def _silence_span(
     rms, block = _block_rms(samples, sample_rate)
     if len(rms) == 0:
         return total, 0
-    reference = float(np.percentile(rms, 90))
+    reference = max(float(np.percentile(rms, 90)), float(np.max(rms)) * 0.1)
     if reference < _SILENCE_ABS_LEVEL:
         return total, 0
     floor = max(reference * 10.0 ** (floor_db / 20.0), _SILENCE_ABS_LEVEL)
     loud = np.flatnonzero(rms >= floor)
     if len(loud) == 0:
         return total, 0
-    prefix = total - len(rms) * block
-    lead = prefix + int(loud[0]) * block
+    lead = int(loud[0]) * block
     tail = total - (int(loud[-1]) + 1) * block
     return lead, max(0, tail)
 
@@ -346,208 +241,70 @@ def _classify_ending(samples: np.ndarray, sample_rate: int) -> EndingType:
     return EndingType.SUSTAINED
 
 
-def _detect_key(
-    samples: np.ndarray, sample_rate: int, focus: str = 'end'
-) -> tuple[str, float]:
-    window = int(_KEY_WINDOW_SECONDS * sample_rate)
-    if len(samples) > window:
-        samples = samples[-window:] if focus == 'end' else samples[:window]
-    if len(samples) < sample_rate // 2:
-        return '', 0.0
-
-    mono = np.mean(samples, axis=1).astype(np.float64)
-    mono -= float(np.mean(mono))
-    rms = float(np.sqrt(np.mean(mono * mono)))
-    if rms < 1e-6:
-        return '', 0.0
-    mono /= rms
-
-    folded = _compute_chromagram(mono, sample_rate)
-    if folded is None:
-        return '', 0.0
-    chroma, bass = folded
-
-    frames = len(chroma)
-    segment_frames = max(
-        1, min(frames, int(_KEY_SEGMENT_SECONDS * sample_rate / _CHROMA_HOP))
-    )
-    step = max(1, int(_KEY_SEGMENT_STEP_SECONDS * sample_rate / _CHROMA_HOP))
-    if frames <= segment_frames:
-        starts = np.array([0], dtype=np.intp)
-    else:
-        count = max(2, int(np.ceil((frames - segment_frames) / step)) + 1)
-        starts = np.linspace(0, frames - segment_frames, count).astype(np.intp)
-
-    proximity = np.linspace(_KEY_FOCUS_FLOOR, 1.0, len(starts)) ** 2
-    if focus == 'start':
-        proximity = proximity[::-1]
-    proximity = proximity / float(np.sum(proximity))
-
-    feature = np.zeros(12, dtype=np.float64)
-    for start, weight in zip(starts, proximity):
-        span = slice(int(start), int(start) + segment_frames)
-        feature += weight * chroma[span].mean(axis=0)
-        feature += weight * _KEY_BASS_WEIGHT * bass[span].mean(axis=0)
-
-    scores = _profileScores(feature)
-    order = np.argsort(scores)[::-1]
-    best = float(scores[order[0]])
-    margin = best - float(scores[order[1]])
-    confidence = float(np.clip(margin / _KEY_MARGIN_SPREAD, 0.0, 1.0)) * float(
-        np.clip(best, 0.0, 1.0)
-    )
-
-    note = _NOTE_NAMES[int(order[0]) % 12]
-    if order[0] >= 12:
-        return f'{note}m', confidence
-    return note, confidence
-
-
-def _profileScores(chroma: np.ndarray) -> np.ndarray:
-    centered = chroma - float(np.mean(chroma))
-    norm = float(np.linalg.norm(centered))
-    if norm < 1e-9:
-        return np.zeros(_KEY_PROFILES.shape[0], dtype=np.float64)
-    return (_KEY_PROFILES_CENTERED @ centered) / (_KEY_PROFILE_NORMS * norm)
-
-
-def _compute_chromagram(
-    mono: np.ndarray, sample_rate: int, hop_length: int = _CHROMA_HOP
-) -> tuple[np.ndarray, np.ndarray] | None:
-    n_fft = hop_length * 2
-    frames = (len(mono) - n_fft) // hop_length + 1
-    if frames < 4:
-        return None
-
-    window = np.hanning(n_fft)
-    view = np.lib.stride_tricks.sliding_window_view(mono, n_fft)[::hop_length][:frames]
-    frame_rms = np.sqrt(np.mean(view * view, axis=1))
-    spectrum = np.abs(np.fft.rfft(view * window, axis=1))
-    del view
-
-    freqs = np.fft.rfftfreq(n_fft, d=1.0 / sample_rate)
-    chroma = _foldPitchClasses(spectrum, freqs, _CHROMA_LOW_HZ, _CHROMA_HIGH_HZ)
-    bass = _foldPitchClasses(spectrum, freqs, _CHROMA_BASS_LOW_HZ, _CHROMA_BASS_HIGH_HZ)
-
-    gate = frame_rms >= max(float(np.median(frame_rms)) * _CHROMA_GATE, 1e-7)
-    chroma[~gate] = 0.0
-    bass[~gate] = 0.0
-    return chroma, bass
-
-
-def _foldPitchClasses(
-    spectrum: np.ndarray,
-    freqs: np.ndarray,
-    low_hz: float,
-    high_hz: float,
-) -> np.ndarray:
-    valid = np.flatnonzero((freqs >= low_hz) & (freqs <= high_hz))
-    if len(valid) == 0:
-        return np.zeros((len(spectrum), 12), dtype=np.float64)
-    pitches = np.rint(12.0 * np.log2(freqs[valid] / 440.0) + 69.0).astype(np.intp) % 12
-    fold = np.zeros((len(valid), 12), dtype=np.float32)
-    fold[np.arange(len(valid)), pitches] = 1.0
-    folded = (spectrum[:, valid] @ fold).astype(np.float64)
-    norm = np.linalg.norm(folded, axis=1, keepdims=True)
-    return folded / np.maximum(norm, 1e-9)
-
-
-def _key_compatibility(key1: str, key2: str) -> float:
-    if not key1 or not key2:
-        return 0.0
-
-    camelot1 = _get_camelot(key1)
-    camelot2 = _get_camelot(key2)
-    if not camelot1 or not camelot2:
-        return 0.0
-
-    num1 = int(camelot1[:-1])
-    mode1 = camelot1[-1]
-    num2 = int(camelot2[:-1])
-    mode2 = camelot2[-1]
-
-    if camelot1 == camelot2:
-        return 1.0
-
-    num_diff = abs(num1 - num2)
-    if num_diff > 6:
-        num_diff = 12 - num_diff
-
-    if num_diff == 0 and mode1 != mode2:
-        return 0.85
-    if num_diff == 1 and mode1 == mode2:
-        return 0.75
-    if num_diff == 1 and mode1 != mode2:
-        return 0.65
-    if num_diff == 2:
-        return 0.40
-    return 0.10
-
-
-def key_pitch_shift(key1: str, key2: str) -> float:
-    """Return the smallest semitone shift that aligns two detected keys."""
-    if not key1 or not key2:
-        return 0.0
-    note1 = key1.removesuffix('m')
-    note2 = key2.removesuffix('m')
-    try:
-        first = _NOTE_NAMES.index(note1)
-        second = _NOTE_NAMES.index(note2)
-    except ValueError:
-        return 0.0
-    shift = (first - second) % 12
-    if shift > 6:
-        shift -= 12
-    return float(shift)
-
-
-def _get_camelot(key: str) -> str:
-    return _CAMELOT_MAP.get(key, '')
-
-
 def _cache_token(
-    current_id: str,
-    next_id: str,
+    current: AudioSegment,
+    following: AudioSegment,
     sample_rate: int,
     channels: int,
-    crossfade_seconds: float,
     crossfade_strength: float,
     max_duration: float,
     curve: str,
     bpm_window: int,
     tempo_match: bool,
-    key_match: bool,
     agc: bool,
     current_gain: float,
     next_gain: float,
     current_duration: float,
 ) -> str:
     payload = '|'.join((
-        current_id,
-        next_id,
-        'structural-transition-v6',
+        'audio-transition-v11-beat',
         str(sample_rate),
         str(channels),
-        f'{crossfade_seconds:.6f}',
         f'{crossfade_strength:.6f}',
         f'{max_duration:.6f}',
         curve,
         str(bpm_window),
         str(tempo_match),
-        str(key_match),
         str(agc),
         f'{current_gain:.6f}',
         f'{next_gain:.6f}',
         f'{current_duration:.6f}',
     )).encode('utf-8')
-    return hashlib.sha256(payload).hexdigest()
+    token = hashlib.sha256(payload)
+    for segment in (current, following):
+        token.update(
+            str((
+                segment.frame_rate,
+                segment.channels,
+                segment.sample_width,
+                len(segment.raw_data),
+            )).encode()
+        )
+        token.update(segment.raw_data)
+    return token.hexdigest()
+
+
+def crossfadeWindow(
+    audio: AudioSegment, seconds: int, *, tail: bool, output_rate: int
+) -> AudioSegment:
+    frames = int(audio.frame_count())
+    count = min(frames, seconds * audio.frame_rate)
+    start = 0
+    if tail:
+        step = audio.frame_rate // gcd(audio.frame_rate, output_rate)
+        start = ceil((frames - count) / step) * step
+        count = frames - start
+    if isinstance(audio, FileAudioSegment):
+        return audio._spawn(audio.readPcm(start, start + count))
+    if count == frames:
+        return audio
+    return audio.get_sample_slice(start, start + count)
 
 
 def getCrossfade(
     current: AudioSegment,
     next: AudioSegment,
-    crossfade_seconds: float,
-    crossfade_strength: float,
+    crossfade_strength: float = 1.0,
     *,
     current_song_id: str | None = None,
     next_song_id: str | None = None,
@@ -555,37 +312,42 @@ def getCrossfade(
     curve: str = 'equal_power',
     bpm_window: int = 15,
     tempo_match: bool = True,
-    key_match: bool = False,
     agc: bool = False,
     current_duration_seconds: float | None = None,
     current_gain: float = 1.0,
     next_gain: float = 1.0,
+    output_rate: int | None = None,
 ) -> CrossFadeInfo:
     strength = _clamp(crossfade_strength, 0.0, 1.0)
-    sample_rate = current.frame_rate
+    bpm_window = max(4, round(bpm_window))
+    sample_rate = output_rate or current.frame_rate
     channels = _target_channels(current, next)
     current_duration = (
         current_duration_seconds
         if current_duration_seconds is not None
-        else len(current) / 1000.0
+        else ceil(current.frame_count() * sample_rate / current.frame_rate)
+        / sample_rate
     )
 
+    window_seconds = max(30, round(max_duration), bpm_window)
+    current_tail = crossfadeWindow(
+        current, window_seconds, tail=True, output_rate=sample_rate
+    )
+    next_head = crossfadeWindow(
+        next, window_seconds, tail=False, output_rate=sample_rate
+    )
     cache_token: str | None = None
-    use_cache = current_song_id is not None and next_song_id is not None
-    if use_cache:
-        assert current_song_id is not None and next_song_id is not None
+    if current_song_id is not None and next_song_id is not None:
         cache_token = _cache_token(
-            current_song_id,
-            next_song_id,
+            current_tail,
+            next_head,
             sample_rate,
             channels,
-            crossfade_seconds,
             strength,
             max_duration,
             curve,
             bpm_window,
             tempo_match,
-            key_match,
             agc,
             current_gain,
             next_gain,
@@ -596,97 +358,25 @@ def getCrossfade(
             _logger.debug('crossfade loaded from cache')
             return cached
 
-    window_seconds = max(
-        30,
-        int(round(max_duration)),
-        int(round(bpm_window)),
-    )
-    window_ms = min(
-        window_seconds * 1000,
-        len(current),
-        len(next),
-    )
-    current_tail = current[-window_ms:]
-    next_head = next[:window_ms]
-    current_samples = _segment_to_samples(current_tail, sample_rate, channels)  # type: ignore
-    next_samples = _segment_to_samples(next_head, sample_rate, channels)  # type: ignore
+    current_samples = _segment_to_samples(current_tail, sample_rate, channels)
+    next_samples = _segment_to_samples(next_head, sample_rate, channels)
 
-    _, tail_silence_frames = _silence_span(current_samples, sample_rate)
-    lead_silence_frames, _ = _silence_span(next_samples, sample_rate)
-    if lead_silence_frames >= len(next_samples):
-        lead_silence_frames = 0
-    tail_silence_frames = min(
-        tail_silence_frames, max(0, len(current_samples) - sample_rate // 2)
-    )
-    content_frames = len(current_samples) - tail_silence_frames
-    content_samples = current_samples[:content_frames]
-    content_duration = current_duration - tail_silence_frames / sample_rate
-    lead_seconds = lead_silence_frames / sample_rate
-
-    ending_type = _classify_ending(current_samples, sample_rate)
-    if key_match:
-        current_key, current_key_confidence = _detect_key(
-            content_samples, sample_rate, 'end'
+    start, trailing = _silence_span(current_samples, sample_rate)
+    lead, _ = _silence_span(next_samples, sample_rate)
+    content = current_samples[: len(current_samples) - trailing]
+    intro = next_samples[lead:]
+    content_duration = current_duration - trailing / sample_rate
+    current_frames = round(content_duration * sample_rate)
+    available = (
+        min(
+            int(max_duration * sample_rate),
+            current_frames - min(sample_rate, current_frames // 4),
+            len(content),
+            len(next_samples) - min(sample_rate, (len(next_samples) - lead) // 4),
         )
-        next_key, next_key_confidence = _detect_key(next_samples, sample_rate, 'start')
-    else:
-        current_key, current_key_confidence = '', 0.0
-        next_key, next_key_confidence = '', 0.0
-    key_compat = _key_compatibility(current_key, next_key)
-    if key_compat > 0.0:
-        key_compat *= 0.5 + 0.5 * min(current_key_confidence, next_key_confidence)
-    timbre_similarity = _timbre_similarity(current_samples, next_samples, sample_rate)
-    _logger.debug(
-        'crossfade ending=%s key=%s->%s compat=%.2f conf=%.2f/%.2f timbre=%.2f',
-        ending_type.value,
-        current_key,
-        next_key,
-        key_compat,
-        current_key_confidence,
-        next_key_confidence,
-        timbre_similarity,
+        - lead
     )
-
-    current_bpm, beat_phase = (
-        _analyze_rhythm(content_samples, sample_rate, bpm_window, tail=True)
-        if tempo_match
-        else (0.0, 0.0)
-    )
-    next_bpm = (
-        _detect_bpm_with_cache(next_samples, sample_rate, next_song_id, bpm_window)
-        if tempo_match
-        else 0.0
-    )
-    target_speed = (
-        _tempo_transition_speed(current_bpm, next_bpm) if tempo_match else 1.0
-    )
-    _logger.debug(
-        'crossfade bpm current=%.2f next=%.2f speed=%.3f',
-        current_bpm,
-        next_bpm,
-        target_speed,
-    )
-
-    fade_frames = _fade_frames(
-        content_samples,
-        next_samples,
-        sample_rate,
-        crossfade_seconds,
-        strength,
-        max_duration,
-        ending_type,
-        current_bpm,
-        next_bpm,
-        lead_seconds,
-    )
-    transition_type = _select_transition_type(
-        ending_type,
-        key_compat,
-        timbre_similarity,
-        current_bpm,
-        next_bpm,
-    )
-    if fade_frames <= 0:
+    if start >= len(content) or not len(intro) or available < 2:
         return CrossFadeInfo(
             start_seconds=current_duration,
             fade_seconds=0.0,
@@ -694,44 +384,140 @@ def getCrossfade(
             sample_rate=sample_rate,
             channels=channels,
             samples=np.zeros((0, channels), dtype=np.float32),
-            target_speed=target_speed,
-            ending_type=ending_type.value,
-            current_key=current_key,
-            next_key=next_key,
-            key_compatibility=key_compat,
-            transition_type=transition_type,
-            timbre_similarity=timbre_similarity,
         )
 
-    window_start = content_frames - fade_frames
-    start_seconds = max(0.0, content_duration - fade_frames / sample_rate)
-    outgoing = _apply_speed_transition(
-        content_samples,
-        target_speed,
-        fade_frames,
-        window_start,
-        sample_rate,
+    ending_type = _classify_ending(content, sample_rate)
+    current_bpm = next_bpm = beat_phase = next_phase = 0.0
+    analysis_frames = max(
+        bpm_window * sample_rate if tempo_match else 0,
+        min(available + 2 * sample_rate, 21 * sample_rate) if curve == 'smart' else 0,
     )
-    incoming = next_samples[:fade_frames]
-    fade_out, fade_in = _build_fades(
-        curve,
+    current_bands = next_bands = np.empty((0, 8), dtype=np.float32)
+    if analysis_frames and available >= sample_rate:
+        current_bands = _bandPower(content[-analysis_frames:], sample_rate, tail=True)
+        next_bands = _bandPower(intro[:analysis_frames], sample_rate)
+    if tempo_match and available >= sample_rate:
+        current_bpm, beat_phase = _analyze_rhythm(
+            content, sample_rate, bpm_window, tail=True, bands=current_bands
+        )
+        next_bpm, next_phase = _analyze_rhythm(
+            intro, sample_rate, bpm_window, bands=next_bands
+        )
+    ratio = 1.0
+    if current_bpm and next_bpm:
+        ratio = next_bpm / current_bpm
+        ratio /= 2 ** round(np.log2(ratio))
+    rhythm_conflict = abs(ratio - 1) > 0.08
+    current_gain = max(0.0, current_gain) if np.isfinite(current_gain) else 1.0
+    next_gain = max(0.0, next_gain) if np.isfinite(next_gain) else 1.0
+    frames, center, timbre_similarity = _adaptive_crossfade_frames(
+        strength,
         ending_type,
-        transition_type,
-        fade_frames,
-        beat_phase,
-        current_bpm,
-        target_speed,
+        current_bpm or next_bpm,
+        curve,
+        current_bands,
+        next_bands,
+        available,
         sample_rate,
+        rhythm_conflict,
+        current_gain,
+        next_gain,
     )
-    mixed = outgoing * fade_out * _clamp(
-        current_gain, 0.0, 4.0
-    ) + incoming * fade_in * _clamp(next_gain, 0.0, 4.0)
+    target_speed = 1.0
+    aligned = False
+    if current_bpm and next_bpm and not rhythm_conflict and frames >= sample_rate:
+        speed = 1.0 if abs(ratio - 1.0) < 0.001 else ratio
+        period = sample_rate * 60.0 / current_bpm / speed
+        next_period = sample_rate * 60.0 / next_bpm
+        limit = available / max(1.0, 1.0 + 0.8 * (speed - 1.0))
+        best = float('inf')
+        for i in range(1, ceil(limit / next_period)):
+            anchor = (i + next_phase) * next_period
+            beats = min(
+                round((frames - anchor) / period + beat_phase),
+                int(np.floor((limit - anchor) / period + beat_phase)),
+            )
+            adjusted = round(anchor + (beats - beat_phase) * period)
+            if adjusted < 2 * period or not 0.4 * adjusted <= anchor <= 0.65 * adjusted:
+                continue
+            score = abs(frames - adjusted) / period + 4 * abs(
+                anchor / adjusted - center
+            )
+            if score < best:
+                best = score
+                chosen = adjusted, anchor / adjusted
+        if best < float('inf'):
+            frames, center = chosen
+            target_speed = speed
+            aligned = True
+    transition_type = _select_transition_type(ending_type, aligned, rhythm_conflict)
+    _logger.debug(
+        'crossfade ending=%s timbre=%.2f bpm=%.2f->%.2f speed=%.3f aligned=%s',
+        ending_type.value,
+        timbre_similarity,
+        current_bpm,
+        next_bpm,
+        target_speed,
+        aligned,
+    )
+
+    if curve == 'smart' and not aligned and frames >= sample_rate:
+        mid = round(frames * center)
+        radius = min(mid, frames - mid, sample_rate // 4)
+        offset = min(sample_rate // 125, frames - mid - radius)
+        begin = len(content) - frames + mid - radius
+        left = content[begin : begin + 2 * radius + offset]
+        right = intro[mid - radius : mid + radius]
+        power = np.sqrt(np.sum(left[: len(right)] ** 2) * np.sum(right**2))
+        if offset > 0 and np.sum(left[: len(right)] * right) < -0.4 * power:
+            from scipy.signal import correlate
+
+            scores = correlate(left, right, mode='valid')[:, 0]
+            if np.max(scores) > 0.2 * power:
+                frames -= int(np.argmax(scores))
+
+    source_frames = round(frames * (1.0 + 0.8 * (target_speed - 1.0)))
+    window_start = len(content) - source_frames
+    start_seconds = max(0.0, content_duration - (lead + source_frames) / sample_rate)
+    outgoing = _apply_speed_transition(
+        content, target_speed, frames, window_start, sample_rate
+    )
+    incoming = intro[:frames]
+    fade_out, fade_in = _build_fades(curve, transition_type, frames, center)
+    outgoing *= current_gain
+    incoming = incoming * next_gain
+    mixed = outgoing * fade_out + incoming * fade_in
+    if (aligned or rhythm_conflict) and curve == 'smart' and sample_rate > 400:
+        from scipy.signal import butter, sosfiltfilt
+
+        bass_filter = butter(2, 150, fs=sample_rate, output='sos').astype(np.float32)
+        beat = min(
+            sample_rate * 60.0 / next_bpm,
+            frames * center,
+            (frames - 1) * (1 - center) * 2,
+        )
+        end = frames * center if aligned else frames * center + beat / 2
+        swap = np.clip(
+            (np.arange(frames, dtype=np.float32) - end) / beat + 1.0,
+            0.0,
+            1.0,
+        )
+        angle = (swap**2 * (3.0 - 2.0 * swap) * (pi / 2.0))[:, None]
+        mixed += sosfiltfilt(bass_filter, outgoing, axis=0) * (
+            np.maximum(0.0, np.cos(angle)) - fade_out
+        )
+        mixed += sosfiltfilt(bass_filter, incoming, axis=0) * (np.sin(angle) - fade_in)
     if agc:
-        mixed = _apply_agc(mixed, sample_rate)
-    mixed = _limit_samples(mixed)
-    fade_seconds = fade_frames / sample_rate
-    fade_out_profile = _fade_profile(fade_out)
-    fade_in_profile = _fade_profile(fade_in)
+        _apply_agc(mixed, outgoing, incoming, fade_out, fade_in, sample_rate)
+    if lead:
+        mixed = np.concatenate((
+            content[window_start - lead : window_start] * current_gain,
+            mixed,
+        ))
+    mixed = _limit_samples(mixed, sample_rate)
+    fade_seconds = len(mixed) / sample_rate
+    fade_out_profile = _fade_profile(fade_out, lead)
+    fade_in_profile = _fade_profile(fade_in, lead)
 
     info = CrossFadeInfo(
         start_seconds=start_seconds,
@@ -742,9 +528,6 @@ def getCrossfade(
         samples=mixed,
         target_speed=target_speed,
         ending_type=ending_type.value,
-        current_key=current_key,
-        next_key=next_key,
-        key_compatibility=key_compat,
         fade_out_profile=fade_out_profile,
         fade_in_profile=fade_in_profile,
         transition_type=transition_type,
@@ -762,21 +545,6 @@ def _clamp(value: float, lower: float, upper: float) -> float:
     return max(lower, min(upper, value))
 
 
-def _tempo_transition_speed(current_bpm: float, next_bpm: float) -> float:
-    if current_bpm <= 0 or next_bpm <= 0:
-        return 1.0
-
-    ratio = next_bpm / current_bpm
-    while ratio < 0.75:
-        ratio *= 2
-    while ratio > 1.5:
-        ratio /= 2
-
-    if ratio < 0.85 or ratio > 1.15:
-        return 1.0
-    return ratio
-
-
 def _target_channels(current: AudioSegment, next: AudioSegment) -> int:
     if current.channels > 1 or next.channels > 1:
         return 2
@@ -788,309 +556,260 @@ def _segment_to_samples(
     sample_rate: int,
     channels: int,
 ) -> np.ndarray:
-    prepared = segment
-    if prepared.frame_rate != sample_rate:
-        prepared = prepared.set_frame_rate(sample_rate)
-    if prepared.channels != channels:
-        prepared = prepared.set_channels(channels)
-
-    samples_raw = np.array(prepared.get_array_of_samples(), dtype=np.float32)
-    if len(samples_raw) == 0:
+    raw = np.frombuffer(segment.raw_data, dtype=segment.array_type)
+    if not raw.size:
         return np.zeros((0, channels), dtype=np.float32)
+    samples = raw.reshape(-1, segment.channels).astype(np.float32)
+    samples /= np.iinfo(raw.dtype).max if segment.sample_width != 4 else 2**31
+    if segment.channels > 2:
+        samples = np.column_stack((
+            samples[:, ::2].mean(axis=1),
+            samples[:, 1::2].mean(axis=1),
+        ))
+    if segment.frame_rate != sample_rate:
+        from scipy.signal import resample_poly
 
-    max_val = np.iinfo(prepared.array_type).max if prepared.sample_width != 4 else 2**31
-    normalized = samples_raw / max_val
-    if channels <= 1:
-        return normalized.reshape(-1, 1).astype(np.float32, copy=False)
-
-    frame_count = len(normalized) // channels
-    return (
-        normalized[: frame_count * channels]
-        .reshape(frame_count, channels)
-        .astype(
-            np.float32,
-            copy=False,
+        factor = gcd(segment.frame_rate, sample_rate)
+        samples = resample_poly(
+            samples, sample_rate // factor, segment.frame_rate // factor, axis=0
         )
-    )
+    if samples.shape[1] != channels:
+        samples = np.repeat(samples, channels, axis=1)
+    return samples
 
 
-def _fade_frames(
-    content_samples: np.ndarray,
-    next_samples: np.ndarray,
-    sample_rate: int,
-    crossfade_seconds: float,
+def _bandPower(
+    samples: np.ndarray, sample_rate: int, *, tail: bool = False
+) -> np.ndarray:
+    from scipy.fft import rfft, rfftfreq
+
+    size = min(len(samples), max(4, round(sample_rate * 0.045)))
+    hop = max(1, round(sample_rate * _ANALYSIS_BLOCK_MS / 1000))
+    if tail:
+        samples = samples[(len(samples) - size) % hop :]
+    windows = np.lib.stride_tricks.sliding_window_view(samples, size, axis=0)[::hop]
+    window = np.hanning(size).astype(np.float32) / size
+    edges = [0, 150, 300, 600, 1200, 2400, 4800, 9600]
+    starts = np.searchsorted(rfftfreq(size, 1 / sample_rate), edges)
+    valid = np.flatnonzero(np.diff(starts, append=size // 2 + 1) > 0)
+    bands = np.zeros((len(windows), len(edges)), dtype=np.float32)
+    for i in range(0, len(windows), 64):
+        spectrum = rfft(windows[i : i + 64] * window, axis=-1)
+        power = np.mean(np.abs(spectrum) ** 2, axis=1)
+        bands[i : i + 64, valid] = np.add.reduceat(power, starts[valid], axis=1)
+    return bands
+
+
+def _transitionFeatures(bands: np.ndarray) -> tuple[np.ndarray, ...]:
+    from scipy.ndimage import gaussian_filter1d
+
+    smooth = gaussian_filter1d(bands, 16, axis=0, mode='nearest')[::10]
+    power = smooth @ np.array([0.38, 0.75, 1, 1, 1.2, 1.5, 1.35, 1.1])
+    reference = max(float(np.percentile(power, 80)), 1e-10)
+    shape = gaussian_filter1d(smooth**0.35, 0.6, axis=1)
+    shape /= np.maximum(np.linalg.norm(shape, axis=1, keepdims=True), 1e-8)
+    mid = np.sqrt(np.minimum(1, smooth[:, 1:5].sum(axis=1) / reference))
+    level = np.sqrt(bands)
+    attack = np.abs(level[2:] - level[:-2])
+    flux = np.linalg.norm(attack, axis=1) / np.sqrt(reference)
+    density = gaussian_filter1d(np.minimum(flux, 1), 20, mode='nearest')[::10]
+    return power, shape, mid, np.minimum(1, density * 4)
+
+
+def _adaptive_crossfade_frames(
     strength: float,
-    max_duration: float = 24.0,
-    ending_type: EndingType | None = None,
-    current_bpm: float = 0.0,
-    next_bpm: float = 0.0,
-    lead_seconds: float = 0.0,
-) -> int:
-    requested_seconds = _adaptive_crossfade_seconds(
-        content_samples,
-        next_samples,
-        sample_rate,
-        crossfade_seconds,
-        strength,
-        max_duration,
-        ending_type,
-        current_bpm,
-        next_bpm,
-        lead_seconds,
-    )
-    requested_frames = int(round(requested_seconds * sample_rate))
-    return min(requested_frames, len(content_samples), len(next_samples))
-
-
-def _adaptive_crossfade_seconds(
-    content_samples: np.ndarray,
-    next_samples: np.ndarray,
+    ending_type: EndingType,
+    bpm: float,
+    curve: str,
+    current_bands: np.ndarray,
+    next_bands: np.ndarray,
+    available: int,
     sample_rate: int,
-    crossfade_seconds: float,
-    strength: float,
-    max_seconds: float = 24.0,
-    ending_type: EndingType | None = None,
-    current_bpm: float = 0.0,
-    next_bpm: float = 0.0,
-    lead_seconds: float = 0.0,
-) -> float:
-    available = min(
-        max_seconds,
-        len(content_samples) / sample_rate,
-        len(next_samples) / sample_rate,
-    )
-    if available <= 0:
-        return 0.0
-
+    rhythm_conflict: bool,
+    current_gain: float,
+    next_gain: float,
+) -> tuple[int, float, float]:
     base_seconds = 2.0 + 5.0 * strength
     if ending_type is EndingType.ABRUPT:
-        base_seconds = max(base_seconds, 3.0 + 5.0 * strength)
+        base_seconds = 3.0 + 5.0 * strength
     elif ending_type is EndingType.SUSTAINED:
         base_seconds = max(base_seconds, 2.5 + 3.0 * strength)
     elif ending_type is EndingType.FADE_OUT:
-        base_seconds = min(base_seconds, 2.0 + 3.0 * strength)
+        base_seconds = 2.0 + 3.0 * strength
     elif ending_type is EndingType.LIVE:
-        base_seconds = min(base_seconds, 1.5 + 2.0 * strength)
-    if crossfade_seconds > 0:
-        base_seconds = max(
-            base_seconds,
-            min(crossfade_seconds, 8.0) * (0.5 + 0.5 * strength),
-        )
+        base_seconds = 1.5 + 2.0 * strength
 
-    bpm = current_bpm if current_bpm > 0 else next_bpm
     if bpm > 0:
-        beat_seconds = 60.0 / bpm
-        phrase_seconds = beat_seconds * 4.0
-        phrases = max(1, min(4, round(base_seconds / phrase_seconds)))
-        base_seconds = phrase_seconds * phrases
-
-    if lead_seconds > 0:
-        base_seconds = max(
-            base_seconds,
-            min(lead_seconds + 1.5, _MAX_LEAD_COVER_SECONDS),
+        phrase_seconds = 240.0 / bpm
+        base_seconds = phrase_seconds * max(
+            1, min(4, round(base_seconds / phrase_seconds))
         )
 
-    return min(available, max(2.0, base_seconds))
+    frames = min(available, round(max(2.0, base_seconds) * sample_rate))
+    if (
+        curve != 'smart'
+        or frames < sample_rate
+        or min(len(current_bands), len(next_bands)) < 10
+    ):
+        return frames, 0.5, 0.0
 
-
-def _power_tilt_fades(frames: int, tilt: float) -> tuple[np.ndarray, np.ndarray]:
-    if frames <= 1:
-        return (
-            np.zeros((max(frames, 0), 1), dtype=np.float32),
-            np.ones((max(frames, 0), 1), dtype=np.float32),
+    span = min(available, frames + round(sample_rate * (2 + 8 * strength)))
+    block = max(1, round(sample_rate * _ANALYSIS_BLOCK_MS / 1000)) * 10
+    context = (span + 2 * sample_rate) * 10 // block
+    left, a_shape, a_mid, a_drums = _transitionFeatures(current_bands[-context:][::-1])
+    right, b_shape, b_mid, b_drums = _transitionFeatures(next_bands[:context])
+    left *= current_gain**2
+    right *= next_gain**2
+    a_ref = max(float(np.percentile(left, 80)), 1e-10)
+    b_ref = max(float(np.percentile(right, 80)), 1e-10)
+    centers = np.array([0.5, 0.42, 0.58, 0.34, 0.66, 0.26, 0.74])[:, None]
+    best = float('inf')
+    choice = frames, 0.5, 0.0
+    step = max(1, block * 2)
+    lower = max(sample_rate, round(frames * (0.32 if rhythm_conflict else 0.5)))
+    candidates = range(frames - ((frames - lower) // step) * step, span, step)
+    for count in (*candidates, span):
+        n = min(len(a_drums), len(b_drums), round(count / block))
+        t = np.linspace(0, 1, n)
+        x = t / (t + (1 - t) * (centers / (1 - centers)))
+        weight = np.sin(x * x * (3 - 2 * x) * (pi / 2)) ** 2
+        power = left[:n][::-1] * (1 - weight) + right[:n] * weight
+        level = 10 * np.log10(np.maximum(power, 1e-10))
+        reference = np.linspace(10 * np.log10(a_ref), 10 * np.log10(b_ref), n)
+        dip = np.clip(reference - level - 1.5, 0, 15)
+        jumps = np.maximum(0, np.abs(level[:, 4:] - level[:, :-4]) - 3)
+        overlap = weight * (1 - weight)
+        overlap /= np.maximum(overlap.sum(axis=1, keepdims=True), 1e-8)
+        color = np.sum(a_shape[:n][::-1] * b_shape[:n], axis=1)
+        texture = np.abs(a_drums[:n][::-1] - b_drums[:n])
+        similarity = np.clip(overlap @ (color - 0.45 * texture), 0, 1)
+        melody = a_mid[:n][::-1] * b_mid[:n]
+        drums = a_drums[:n][::-1] * b_drums[:n]
+        clash = overlap @ (melody + 4 * rhythm_conflict * drums)
+        target = frames * (0.65 + 0.35 * similarity)
+        if rhythm_conflict:
+            target *= 0.58
+        score = (
+            np.mean(dip**2, axis=1)
+            + 0.15 * np.max(dip, axis=1) ** 2
+            + 0.08 * np.max(jumps, axis=1, initial=0) ** 2
+            + 0.16 * ((count - target) / sample_rate) ** 2
+            + 10 * (centers[:, 0] - 0.5) ** 2
+            + 3 * (1 - similarity)
+            + clash
         )
-
-    progress = np.linspace(0.0, 1.0, frames, dtype=np.float32)
-    exponent = max(tilt, 1.0)
-    fade_out = np.clip(np.cos(progress * pi / 2.0), 0.0, 1.0).astype(np.float32)
-    fade_in = np.clip(np.sin(progress * pi / 2.0), 0.0, 1.0).astype(np.float32)
-    fade_out = fade_out**exponent
-    fade_in = fade_in ** (1.0 / exponent)
-    power = np.maximum(np.sqrt(fade_out * fade_out + fade_in * fade_in), 1e-6)
-    fade_out = (fade_out / power).reshape(-1, 1)
-    fade_in = (fade_in / power).reshape(-1, 1)
-    return fade_out.astype(np.float32), fade_in.astype(np.float32)
+        index = int(np.argmin(score))
+        if score[index] < best:
+            best = float(score[index])
+            choice = count, float(centers[index, 0]), float(similarity[index])
+    return choice
 
 
-def _sigmoid_values(frames: int) -> np.ndarray:
-    if frames <= 1:
-        return np.ones(max(frames, 0), dtype=np.float32)
-    x = np.linspace(-4.0, 4.0, frames, dtype=np.float32)
-    values = 1.0 / (1.0 + np.exp(-x))
-    return ((values - values[0]) / (values[-1] - values[0])).astype(np.float32)
-
-
-def _fade_in_curve(curve: str, tilt: float, frames: int) -> np.ndarray:
-    if curve == 'linear':
-        return np.linspace(0.0, 1.0, frames, dtype=np.float32).reshape(-1, 1)
-    if curve == 'sigmoid':
-        return _sigmoid_values(frames).reshape(-1, 1)
-    return _power_tilt_fades(frames, tilt)[1]
-
-
-def _fade_out_curve(curve: str, tilt: float, frames: int) -> np.ndarray:
-    if curve in ('linear', 'sigmoid'):
-        return 1.0 - _fade_in_curve(curve, tilt, frames)
-    return _power_tilt_fades(frames, tilt)[0]
-
-
-def _select_fade_curve(curve: str, frames: int) -> tuple[np.ndarray, np.ndarray]:
-    return _fade_out_curve(curve, 1.0, frames), _fade_in_curve(curve, 1.0, frames)
-
-
-def _smart_tilt(transition_type: str, ending_type: EndingType) -> float:
-    if transition_type == 'harmonic_blend':
-        return 1.05
-    if ending_type is EndingType.ABRUPT:
-        return _ABRUPT_TILT
-    if ending_type is EndingType.LIVE:
-        return 1.3
-    if ending_type is EndingType.FADE_OUT:
-        return 1.15
-    return _SMART_TILT
-
-
-def _fade_profile(values: np.ndarray, points: int = 9) -> tuple[float, ...]:
-    if len(values) == 0:
-        return ()
-    stride = max(1, len(values) // points)
-    sampled = values[::stride, 0][:points]
+def _fade_profile(values: np.ndarray, lead: int) -> tuple[float, ...]:
+    frames = np.linspace(-lead, len(values) - 1, 9, dtype=np.intp)
+    sampled = values[np.maximum(frames, 0), 0]
     return tuple(float(value) for value in sampled)
-
-
-def _timbre_similarity(
-    current: np.ndarray, following: np.ndarray, sample_rate: int
-) -> float:
-    """Compare broad spectral shape without depending on absolute loudness."""
-    analysis_frames = min(len(current), len(following), sample_rate * 8)
-    if analysis_frames < sample_rate:
-        return 0.0
-
-    def _spectral_signature(samples: np.ndarray) -> np.ndarray:
-        mono = np.mean(samples, axis=1)
-        frame_size = min(4096, len(mono))
-        starts = np.linspace(0, len(mono) - frame_size, 12).astype(np.intp)
-        signature = np.zeros(12, dtype=np.float64)
-        frequencies = np.fft.rfftfreq(frame_size, 1.0 / sample_rate)
-        bands = np.geomspace(50.0, min(16000.0, sample_rate * 0.48), 13)
-        window = np.hanning(frame_size)
-        for start in starts:
-            spectrum = np.abs(np.fft.rfft(mono[start : start + frame_size] * window))
-            for index in range(12):
-                mask = (frequencies >= bands[index]) & (frequencies < bands[index + 1])
-                if np.any(mask):
-                    signature[index] += float(np.mean(spectrum[mask] ** 2))
-        signature = np.log1p(signature)
-        signature -= float(np.mean(signature))
-        norm = float(np.linalg.norm(signature))
-        return signature / norm if norm > 1e-8 else signature
-
-    current_signature = _spectral_signature(current[-analysis_frames:])
-    next_signature = _spectral_signature(following[:analysis_frames])
-    similarity = float(np.dot(current_signature, next_signature))
-    return _clamp((similarity + 1.0) * 0.5, 0.0, 1.0)
 
 
 def _select_transition_type(
     ending_type: EndingType,
-    key_compatibility: float,
-    timbre_similarity: float,
-    current_bpm: float,
-    next_bpm: float,
+    aligned: bool,
+    rhythm_conflict: bool,
 ) -> str:
-    tempo_ratio = _tempo_transition_speed(current_bpm, next_bpm)
-    tempo_compatible = current_bpm > 0 and next_bpm > 0 and tempo_ratio != 1.0
-    if key_compatibility >= 0.65 and timbre_similarity >= 0.55:
-        return 'harmonic_blend'
-    if tempo_compatible and ending_type in (EndingType.ABRUPT, EndingType.LIVE):
+    if rhythm_conflict:
+        return 'smart_crossfade'
+    if aligned and ending_type in (EndingType.ABRUPT, EndingType.LIVE):
         return 'beat_cut'
-    if timbre_similarity >= 0.72:
-        return 'texture_bridge'
+    if aligned:
+        return 'beat_match'
     return 'smart_crossfade'
-
-
-_SIMPLE_CURVES = ('equal_power', 'sigmoid', 'linear')
 
 
 def _build_fades(
     curve: str,
-    ending_type: EndingType,
     transition_type: str,
     frames: int,
-    beat_phase: float,
-    current_bpm: float,
-    target_speed: float,
-    sample_rate: int,
+    center: float,
 ) -> tuple[np.ndarray, np.ndarray]:
-    if curve in _SIMPLE_CURVES:
-        return _select_fade_curve(curve, frames)
-    if frames <= 1:
-        return _select_fade_curve(curve, frames)
-    if transition_type == 'beat_cut':
-        fade_seconds = frames / sample_rate
-        period = 60.0 / current_bpm
-        distance_to_next = beat_phase * period
-        midpoint_source = fade_seconds * (0.5 + (target_speed - 1.0) / 8.0)
-        beat_source = (
-            fade_seconds
-            + distance_to_next
-            + round((midpoint_source - fade_seconds - distance_to_next) / period)
-            * period
-        )
-        warp_ratio = 2.0 * (target_speed - 1.0) * beat_source / fade_seconds
-        warped_beat = 2.0 * beat_source / (1.0 + sqrt(1.0 + warp_ratio))
-        center = float(np.clip(warped_beat / fade_seconds, 0.15, 0.85))
-        progress = np.linspace(0.0, 1.0, frames, dtype=np.float32)
-        fade_in = 1.0 / (1.0 + np.exp(-(progress - center) * 28.0))
-        fade_in = fade_in.reshape(-1, 1).astype(np.float32, copy=False)
-        return (1.0 - fade_in).astype(np.float32, copy=False), fade_in
-    if transition_type == 'texture_bridge':
-        progress = np.linspace(0.0, 1.0, frames, dtype=np.float32).reshape(-1, 1)
-        return (
-            np.sqrt(1.0 - progress).astype(np.float32, copy=False),
-            (progress**0.75).astype(np.float32, copy=False),
-        )
-    return _power_tilt_fades(frames, _smart_tilt(transition_type, ending_type))
+    progress: np.ndarray = np.linspace(0.0, 1.0, frames, dtype=np.float32).reshape(
+        -1, 1
+    )
+    if curve == 'linear':
+        return 1.0 - progress, progress
+    if curve == 'sigmoid':
+        values = 1.0 / (1.0 + np.exp(4.0 - 8.0 * progress))
+        fade_in = (values - values[0]) / (values[-1] - values[0])
+        return 1.0 - fade_in, fade_in
+    if curve == 'smart':
+        progress = progress / (progress + (1.0 - progress) * (center / (1.0 - center)))
+        if transition_type == 'beat_cut':
+            progress = np.clip(2.0 * progress - 0.5, 0.0, 1.0)
+        progress = progress * progress * (3.0 - 2.0 * progress)
+    angle = progress * (pi / 2.0)
+    return np.maximum(0.0, np.cos(angle)), np.sin(angle)
 
 
 def _apply_agc(
-    mixed: np.ndarray, sample_rate: int, threshold_db: float = 2.0
-) -> np.ndarray:
-    if len(mixed) < sample_rate // 5:
-        return mixed
-    block_size = sample_rate // 10
-    usable = len(mixed) // block_size * block_size
-    if usable <= 0:
-        return mixed
-    blocks = mixed[:usable].reshape(-1, block_size)
-    block_rms = np.sqrt(np.mean(blocks * blocks, axis=1))
-    rms_max = float(np.max(block_rms))
-    rms_min = float(np.min(block_rms))
-    if rms_max < 1e-6:
-        return mixed
-    dip_ratio = rms_min / rms_max
-    threshold_linear = 10.0 ** (-threshold_db / 20.0)
-    if dip_ratio >= threshold_linear:
-        return mixed
-    # The transition must join the two unmodified tracks at both endpoints.
-    # A one-way gain ramp fixes the middle dip but leaves its boosted final
-    # sample beside the next player's unboosted first sample.
-    peak_gain = (1.0 / max(dip_ratio, 0.01)) ** 0.3
-    progress = np.linspace(0.0, pi, len(mixed), dtype=np.float32)
-    gain_curve = 1.0 + (peak_gain - 1.0) * np.sin(progress)
-    gain_curve[0] = 1.0
-    gain_curve[-1] = 1.0
-    return (mixed * gain_curve.reshape(-1, 1)).astype(np.float32, copy=False)
+    mixed: np.ndarray,
+    outgoing: np.ndarray,
+    incoming: np.ndarray,
+    fade_out: np.ndarray,
+    fade_in: np.ndarray,
+    sample_rate: int,
+) -> None:
+    from scipy.ndimage import gaussian_filter1d
+
+    if len(mixed) < max(3, sample_rate // 5):
+        return
+    actual, block = _block_rms(mixed, sample_rate, 20)
+    left, _ = _block_rms(outgoing, sample_rate, 20)
+    right, _ = _block_rms(incoming, sample_rate, 20)
+    centers = np.minimum(np.arange(len(actual)) * block + block // 2, len(mixed) - 1)
+    a = fade_out[centers, 0] ** 2
+    b = fade_in[centers, 0] ** 2
+    expected = (left**2 * a + right**2 * b) / (a + b)
+    reference = gaussian_filter1d(expected, 6, mode='nearest')
+    typical = (np.percentile(left, 70) ** 2 * a + np.percentile(right, 70) ** 2 * b) / (
+        a + b
+    )
+    overlap = np.sqrt(a * b) * 2.0 / (a + b)
+    shortfall = np.maximum(typical * 0.8 - reference, 0.0)
+    reference += np.minimum(shortfall, reference) * overlap
+    measured = gaussian_filter1d(actual**2, 6, mode='nearest')
+    ratio = (reference + 1e-8) / (measured + 1e-8)
+    correction = np.sqrt(np.clip(ratio, 0.5, 2.0)) - 1.0
+    gain = np.interp(np.arange(len(mixed)), centers, correction).astype(np.float32)
+    edge = min(len(mixed) // 2, max(1, sample_rate // 10))
+    taper = np.sin(np.linspace(0, pi / 2, edge, dtype=np.float32)) ** 2
+    gain[:edge] *= taper
+    gain[-edge:] *= taper[::-1]
+    mixed *= 1.0 + gain[:, None]
 
 
-def _limit_samples(samples: np.ndarray) -> np.ndarray:
-    if len(samples) == 0:
-        return samples.astype(np.float32, copy=False)
-
-    peak = float(np.max(np.abs(samples)))
-    if peak > 1.0:
-        samples = samples / peak
-    return samples.astype(np.float32, copy=False)
+def _limit_samples(samples: np.ndarray, sample_rate: int) -> np.ndarray:
+    if not len(samples):
+        return samples
+    peaks = np.max(np.abs(samples), axis=1)
+    if np.max(peaks) <= 1.0:
+        return samples
+    block = max(1, round(sample_rate / 1000))
+    starts = np.arange(0, len(samples), block)
+    peak = np.maximum.reduceat(peaks, starts)
+    reduction = np.sqrt(1.0 - 1.0 / np.maximum(peak, 1.0))
+    time = starts / sample_rate
+    attack = (
+        np.maximum.accumulate((reduction - time / 0.012)[::-1])[::-1] + time / 0.012
+    )
+    release = np.maximum.accumulate(reduction + time / 0.16) - time / 0.16
+    envelope = np.maximum(attack, release) ** 2
+    edges = np.maximum(np.r_[0, envelope], np.r_[envelope, 0])
+    edges[0] = edges[-1] = 0.0
+    gain = np.interp(
+        np.arange(len(samples)), np.r_[starts, len(samples) - 1], 1.0 - edges
+    )
+    gain = np.minimum(gain, 1.0 / np.maximum(peaks, 1.0))
+    samples *= gain[:, None]
+    return samples
 
 
 def _analyze_rhythm(
@@ -1099,7 +818,11 @@ def _analyze_rhythm(
     analysis_seconds: int = 15,
     *,
     tail: bool = False,
+    bands: np.ndarray | None = None,
 ) -> tuple[float, float]:
+    from scipy.ndimage import gaussian_filter1d
+    from scipy.signal import find_peaks
+
     if sample_rate <= 0:
         return 0.0, 0.0
     analysis_seconds = max(4, analysis_seconds)
@@ -1107,6 +830,45 @@ def _analyze_rhythm(
     if analysis_frames < sample_rate * 4:
         return 0.0, 0.0
     window = samples[-analysis_frames:] if tail else samples[:analysis_frames]
+    hop = max(1, round(sample_rate * _ANALYSIS_BLOCK_MS / 1000))
+    size = max(4, round(sample_rate * 0.045))
+    if bands is None:
+        bands = _bandPower(window, sample_rate, tail=tail)
+    count = (analysis_frames - size) // hop + 1
+    bass = np.sqrt(bands[-count:, 0] if tail else bands[:count, 0])
+    envelope = gaussian_filter1d(bass, 1)
+    attacks = np.maximum(0, np.gradient(envelope))
+    threshold = max(np.percentile(envelope, 95) * 0.09, attacks.max() * 0.18, 1e-4)
+    peaks, _ = find_peaks(attacks, height=threshold, distance=18)
+    if len(peaks) >= 5:
+        times = (peaks * hop + size / 2) / sample_rate + 0.008
+        if tail:
+            times -= ((len(bass) - 1) * hop + size) / sample_rate
+        weights = attacks[peaks] ** 0.7
+        weights /= weights.sum()
+        periods = 60.0 / np.arange(50, 210.25, 0.25)
+        cycles = times / periods[:, None]
+        votes = np.sum(np.exp(2j * pi * cycles) * weights, axis=1)
+        cycles -= np.angle(votes)[:, None] / (2 * pi)
+        error = np.abs(cycles - np.rint(cycles)) * periods[:, None]
+        matches = error < np.minimum(0.042, periods * 0.09)[:, None]
+        coverage = np.minimum(1, matches.sum(axis=1) * periods / np.ptp(times))
+        support = np.sum(matches * weights, axis=1)
+        best = np.argmax((0.7 * support + 0.3 * np.abs(votes)) * np.sqrt(coverage))
+        mask = matches[best]
+        hits = times[mask]
+        if (
+            len(hits) >= 5
+            and coverage[best] >= 0.4
+            and support[best] >= 0.55
+            and abs(votes[best]) >= 0.33
+            and np.min(np.abs(hits)) < 2
+            and np.ptp(hits) >= 2
+        ):
+            ticks = np.rint(cycles[best, mask])
+            period, phase = np.polyfit(ticks, hits, 1, w=weights[mask])
+            if 60 / 210 <= period <= 60 / 50:
+                return float(60 / period), float((phase / period) % 1)
     grid: tuple[float, float] | None = None
     grid_time = 0.0
     strong_period = 0.0
@@ -1131,49 +893,20 @@ def _analyze_rhythm(
             ):
                 grid = period, next_beat
                 grid_time = stop / sample_rate
+                if not tail and grid_time >= 6.0 and confidence >= 0.55:
+                    break
     except Exception:
         _logger.exception('Rhythm detection failed')
         return 0.0, 0.0
     duration = analysis_frames / sample_rate
-    if grid is None or duration - grid_time > 2.0:
+    if grid is None or (tail and duration - grid_time > 2.0):
         return 0.0, 0.0
     period, next_beat = grid
     bpm = 60.0 / period
     if not 50.0 <= bpm <= 210.0:
         return 0.0, 0.0
-    phase = ((next_beat - duration) / period) % 1.0
+    phase = ((next_beat - (duration if tail else 0.0)) / period) % 1.0
     return bpm, phase
-
-
-def _detect_bpm(
-    samples: np.ndarray, sample_rate: int, analysis_seconds: int = 15
-) -> float:
-    return _analyze_rhythm(samples, sample_rate, analysis_seconds)[0]
-
-
-_bpm_cache: dict[tuple[str, int, int], float] = {}
-
-
-def _detect_bpm_with_cache(
-    samples: np.ndarray,
-    sample_rate: int,
-    song_id: str | None,
-    analysis_seconds: int = 15,
-) -> float:
-    analysis_seconds = max(4, int(round(analysis_seconds)))
-    if song_id:
-        key = (song_id, sample_rate, analysis_seconds)
-        cached = _bpm_cache.get(key)
-        if cached is not None:
-            return cached
-    try:
-        bpm = _detect_bpm(samples, sample_rate, analysis_seconds)
-    except Exception:
-        _logger.exception('BPM detection failed')
-        bpm = 0.0
-    if song_id and bpm > 0:
-        _bpm_cache[(song_id, sample_rate, analysis_seconds)] = bpm
-    return bpm
 
 
 def _apply_speed_transition(
@@ -1187,12 +920,10 @@ def _apply_speed_transition(
         return samples[window_start : window_start + frames].copy()
 
     offsets = np.arange(frames, dtype=np.float64)
-    positions = (
-        window_start
-        + offsets
-        + (target_speed - 1.0) * offsets * offsets / (2.0 * frames)
-    )
-    positions = np.clip(positions, float(window_start), float(len(samples) - 1))
+    ramp = 0.4 * frames
+    elapsed = np.minimum(offsets, ramp)
+    advance = elapsed**2 / (2.0 * ramp) + offsets - elapsed
+    positions = window_start + offsets + (target_speed - 1.0) * advance
 
     stretcher = WsolaStretcher(
         lambda start, stop: samples[start:stop], lambda: len(samples)

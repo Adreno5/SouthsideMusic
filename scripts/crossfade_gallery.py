@@ -79,7 +79,7 @@ def main() -> None:
         ax.text(
             0.03,
             0.08,
-            f'dip {dip:+.2f} dB · key {info.current_key or "?"} -> {info.next_key or "?"}',
+            f'dip {dip:+.2f} dB · beat aligned {info.transition_type in ("beat_match", "beat_cut")}',
             transform=ax.transAxes,
             fontsize=7,
             color=lab.MUTED,
@@ -91,15 +91,18 @@ def main() -> None:
 
     ax = figure.add_subplot(grid[2, 0])
     timbre = [entry[2].timbre_similarity for entry in results]
-    keys = [entry[2].key_compatibility for entry in results]
+    aligned = [
+        float(entry[2].transition_type in ('beat_match', 'beat_cut'))
+        for entry in results
+    ]
     ax.scatter(
-        timbre, keys, c=dips, cmap='magma', s=46, edgecolor=lab.MUTED, linewidth=0.5
+        timbre, aligned, c=dips, cmap='magma', s=46, edgecolor=lab.MUTED, linewidth=0.5
     )
-    for index, (x_value, y_value) in enumerate(zip(timbre, keys)):
+    for index, (x_value, y_value) in enumerate(zip(timbre, aligned)):
         ax.annotate(f'{index + 1:02d}', (x_value, y_value), fontsize=7, color=lab.TEXT)
-    ax.set_title('candidate pool · timbre vs key', fontsize=9)
+    ax.set_title('candidate pool · timbre vs beat alignment', fontsize=9)
     ax.set_xlabel('timbre similarity')
-    ax.set_ylabel('key compatibility')
+    ax.set_ylabel('beat aligned')
     ax.grid(True, alpha=0.2)
 
     ax = figure.add_subplot(grid[2, 1])

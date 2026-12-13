@@ -722,12 +722,6 @@ class SettingPage(QWidget):
             advanced=True,
         )
         self.addCheckSetting(
-            'setting_page.crossfade_key_match',
-            'setting_page.crossfade_key_match_description',
-            'crossfade_key_match',
-            advanced=True,
-        )
-        self.addCheckSetting(
             'setting_page.crossfade_agc',
             'setting_page.crossfade_agc_description',
             'crossfade_agc',

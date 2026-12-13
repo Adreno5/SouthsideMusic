@@ -1,4 +1,7 @@
 import logging
+import weakref
+from collections.abc import Iterator
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import requests
@@ -21,7 +24,6 @@ from qfluentwidgets import (
     CardWidget,
     FluentIcon,
     InfoBar,
-    Path,
     PrimaryToolButton,
     SubtitleLabel,
     TextEdit,
@@ -34,8 +36,8 @@ from views.translation_handler import TranslationHandler
 from core.i18n import tr
 from core.qt_utils import removeWidgets
 from core.downloader import asyncTask
-from core.image import loadImageFromBytes, loadImageFromPath
-from core.models import BeReplyComment, Comment, CommentInfo, UserInfo
+from core.image import loadImageFromBytes, loadImageFromPath, submitImageTask
+from core.models import BeReplyComment, Comment, CommentInfo, SongStorable, UserInfo
 
 if TYPE_CHECKING:
     from core.app_context import AppContext
@@ -125,34 +127,39 @@ class CommentCard(QWidget):
         publisher: UserInfo,
         size: int,
     ) -> None:
-        avatar_path = (
-            Path('data', 'image', f'u_avatar{publisher.id}').absolute().resolve()
-        )
+        ctx = self.ctx
+        avatar_ref = weakref.ref(avatar)
         target = QSize(size, size)
 
         def _apply(image: QImage) -> None:
-            if shiboken6.isValid(avatar) and not image.isNull():
-                avatar.setImage(QPixmap.fromImage(image))
-
-        result: dict[str, QImage] = {}
+            current = avatar_ref()
+            if (
+                current is not None
+                and shiboken6.isValid(current)
+                and not image.isNull()
+            ):
+                current.setImage(QPixmap.fromImage(image))
 
         def _load() -> None:
+            if avatar_ref() is None:
+                return
+            avatar_path = Path('data', 'image', f'u_avatar{publisher.id}')
             try:
                 if avatar_path.is_file():
-                    result['image'] = loadImageFromPath(str(avatar_path), target)
-                    return
-                data = requests.get(publisher.avatar_url, timeout=(3.05, 8)).content
-                result['image'] = loadImageFromBytes(data, target)
-                avatar_path.write_bytes(data)
-            except (FileNotFoundError, PermissionError, requests.RequestException):
+                    image = loadImageFromPath(str(avatar_path), target)
+                else:
+                    response = requests.get(publisher.avatar_url, timeout=(3.05, 8))
+                    response.raise_for_status()
+                    data = response.content
+                    image = loadImageFromBytes(data, target)
+                    if not image.isNull():
+                        avatar_path.parent.mkdir(parents=True, exist_ok=True)
+                        avatar_path.write_bytes(data)
+            except (OSError, requests.RequestException):
                 return
+            ctx.addScheduledTask(_apply, image)
 
-        def _applyLoaded() -> None:
-            image = result.get('image')
-            if image is not None:
-                _apply(image)
-
-        asyncTask(_load, (), self, _applyLoaded)
+        submitImageTask(_load)
 
 
 class CommentsPage(SScrollArea):
@@ -165,6 +172,8 @@ class CommentsPage(SScrollArea):
         layout = QVBoxLayout()
         widget.setLayout(layout)
 
+        self._comments_seq = 0
+        self._comments_song: SongStorable | None = None
         self.page: int = 1
         self.cursor: str = '-1'
         self.loading = False
@@ -226,6 +235,11 @@ class CommentsPage(SScrollArea):
         self.send_button.setEnabled(payload <= 140)
 
     def checkRect(self) -> None:
+        if not self.isVisible():
+            return
+        if self._comments_song is not self.ctx.playing_manager.current_song:
+            self.loadComments()
+            return
         bar = self.verticalScrollBar()
         if (
             self.ctx.main_window
@@ -238,6 +252,9 @@ class CommentsPage(SScrollArea):
             self.loadMore()
 
     def loadComments(self) -> None:
+        self._comments_seq += 1
+        self._comments_song = self.ctx.playing_manager.current_song
+        self.loading = False
         self.page = 1
         self.cursor = '-1'
         self.can_load_more = True
@@ -246,77 +263,84 @@ class CommentsPage(SScrollArea):
         self.verticalScrollBar().setValue(self.verticalScrollBar().minimum())
         self.loadMore()
 
-    def _addComments(self, comments: list[Comment]) -> int:
-        added_count = 0
-        for comment in comments:
-            parent = comment.be_replied[0] if comment.be_replied else None
-            if parent is None:
-                if comment.id not in self.comment_card_map:
-                    card = CommentCard(comment, self.ctx)
-                    self.comments_layout.addWidget(card)
-                    self.comment_card_map[comment.id] = card
-                    added_count += 1
-                continue
-
-            parent_card = self.comment_card_map.get(parent.id)
-            if parent_card is None:
-                parent_card = CommentCard(parent, self.ctx)
-                self.comments_layout.addWidget(parent_card)
-                self.comment_card_map[parent.id] = parent_card
-                added_count += 1
-
-            current_card = self.comment_card_map.get(comment.id)
-            if current_card is not None and current_card is not parent_card:
-                added_count += parent_card.addReply(comment)
-                for reply in current_card.replies:
-                    added_count += parent_card.addReply(reply)
-                for comment_id in current_card.comment_ids:
-                    self.comment_card_map[comment_id] = parent_card
-                self.comments_layout.removeWidget(current_card)
-                current_card.deleteLater()
-            else:
-                added_count += parent_card.addReply(comment)
-
-            self.comment_card_map[comment.id] = parent_card
-
-        return added_count
-
     def loadMore(self) -> None:
         if self.loading or not self.can_load_more:
             return
 
-        current = self.ctx.playing_manager.current_song
+        current = self._comments_song
         if current is None:
             return
 
         self.loading = True
-        request_cursor = self.cursor
+        seq = self._comments_seq
+        page = self.page
+        cursor = self.cursor
 
         def _load() -> None:
-            info = getBackend().getComments(
-                current.id, self.page, 20, 'time', self.cursor
+            try:
+                info = getBackend().getComments(current.id, page, 20, 'time', cursor)
+            except Exception as error:
+                self._logger.exception(error)
+                info = None
+            self.ctx.addScheduledSteps(_show(info))
+
+        def _current() -> bool:
+            return (
+                seq == self._comments_seq
+                and current is self.ctx.playing_manager.current_song
+                and shiboken6.isValid(self)
             )
 
-            def _loaded(info: CommentInfo) -> None:
-                added_count = self._addComments(info.comments)
+        def _show(info: CommentInfo | None) -> Iterator[None]:
+            if not _current():
+                return
+            if info is None:
+                self.can_load_more = False
+                self.loading = False
+                return
+            added_count = 0
+            for comment in info.comments:
+                parent = comment.be_replied[0] if comment.be_replied else None
+                if parent is None:
+                    if comment.id not in self.comment_card_map:
+                        card = CommentCard(comment, self.ctx)
+                        self.comments_layout.addWidget(card)
+                        self.comment_card_map[comment.id] = card
+                        added_count += 1
+                else:
+                    parent_card = self.comment_card_map.get(parent.id)
+                    if parent_card is None:
+                        parent_card = CommentCard(parent, self.ctx)
+                        self.comments_layout.addWidget(parent_card)
+                        self.comment_card_map[parent.id] = parent_card
+                        added_count += 1
 
-                self.cursor = info.cursor
-                cursor_advanced = info.cursor != request_cursor
-                self.can_load_more = (
-                    bool(info.comments)
-                    and self.page * 20 < info.total
-                    and (added_count > 0 or cursor_advanced)
-                )
-                self.page += 1
+                    current_card = self.comment_card_map.get(comment.id)
+                    if current_card is not None and current_card is not parent_card:
+                        added_count += parent_card.addReply(comment)
+                        for reply in current_card.replies:
+                            added_count += parent_card.addReply(reply)
+                        for comment_id in current_card.comment_ids:
+                            self.comment_card_map[comment_id] = parent_card
+                        self.comments_layout.removeWidget(current_card)
+                        current_card.deleteLater()
+                    else:
+                        added_count += parent_card.addReply(comment)
 
-            self.ctx.addScheduledTask(lambda: _loaded(info))
+                    self.comment_card_map[comment.id] = parent_card
+                yield
+                if not _current():
+                    return
+            self.cursor = info.cursor
+            self.can_load_more = (
+                bool(info.comments)
+                and page * 20 < info.total
+                and (added_count > 0 or info.cursor != cursor)
+            )
+            self.page += 1
+            self.loading = False
 
-        asyncTask(
-            _load,
-            (),
-            self,
-            finished=lambda: setattr(self, 'loading', False),
-        )
+        asyncTask(_load, (), self)
 
     def send(self):
         backend = getBackend()

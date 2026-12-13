@@ -65,7 +65,7 @@ Southside Music is an independent, non-commercial project and is not an official
 - Independent pitch shift from `-12` to `+12` semitones
 - Graphical EQ curve editor with live spectrum feedback
 - Optional stereo Haas widening and reverb
-- Smart crossfade with adaptive duration, transition curves, tempo and key matching, and automatic gain control
+- Smart crossfade with adaptive duration, transition curves, beat matching, and automatic gain control
 - Optional lyric handoff, which carries the outgoing lyrics into the incoming track instead of blinking to black
 - Silent-ending detection with configurable threshold and detection window
 - On-the-fly quality switching from standard streams up to lossless, Hi-Res, and Master
@@ -184,7 +184,9 @@ Drag the progress line to seek after the track is ready. Open the queue panel to
 
 ### Handoff and Crossfade
 
-Crossfade analyzes adjacent tracks and prepares a transition near the current song's ending. Advanced settings expose transition strength, curve, maximum duration, BPM window, tempo matching, key matching, and automatic gain control. Lyric handoff can keep the lyrics running across the transition. Disable crossfade when exact track boundaries are preferred.
+The `smart` curve analyzes the audio waveform, loudness, timbre, bass, and beat pattern to choose a handoff point and duration. If the next track opens with silence, the current track keeps playing over it. Crossfade timing does not read lyrics or require an additional model.
+
+With tempo matching enabled, clear beats at similar tempos are aligned. The `smart` curve also hands off the bass separately. Gain compensation smooths local dips and swells. Advanced settings control strength, curve, maximum duration, and BPM analysis window. Lyric handoff controls the lyrics display. Disable crossfade to preserve the original track boundaries.
 
 ### Lyrics and Lyric Video
 
@@ -235,7 +237,7 @@ Settings use a compact default view. Enable **Advanced Settings** to expose deta
 | App | Language, SMTC service, AFK timeout, debug mode | Partly |
 | Window | Cover-color background strength | No |
 | Playback | Play order, output device, speed, pitch, smart skip | Partly |
-| Handoff | Crossfade strength, curve, duration, BPM window, tempo, key, gain matching, lyric handoff | No |
+| Handoff | Crossfade strength, curve, duration, BPM window, beat matching, gain matching, lyric handoff | No |
 | Playback Effects | Stereo width, reverb, EQ curve | Partly |
 | Desktop Lyrics | Visibility, anchor, position reset | No |
 | Cache Storage | Automatic cleanup, cache age, space limit, download concurrency | Partly |

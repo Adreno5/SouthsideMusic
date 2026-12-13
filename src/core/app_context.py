@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
+from collections import deque
+from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any, Callable, cast
 
-from PySide6.QtCore import QObject, QTimer, Signal
-from views.comments_page import CommentsPage
+from PySide6.QtCore import QObject, Qt, Signal
 
 if TYPE_CHECKING:
     from core.audio_player import AudioPlayer
@@ -24,6 +26,7 @@ if TYPE_CHECKING:
     from core.ws_server import WebSocketServer, QObjectHandler
     from PySide6.QtWidgets import QApplication
     from services.services import EventsServices
+    from views.comments_page import CommentsPage
     from views.desktop_lyrics import DesktopLyricsPage
     from views.dependences_window import DependencesWindow
     from views.favorites_page import FavoritesPage
@@ -44,30 +47,48 @@ class _ScheduledTaskRunner(QObject):
     def __init__(self) -> None:
         super().__init__()
         self._logger = logging.getLogger(__name__)
-        self._scheduled_tasks: list[
+        self._scheduled_tasks: deque[
             tuple[Callable[..., Any], tuple[Any, ...], dict[str, Any]]
-        ] = []
+        ] = deque()
         self._scheduled_tasks_lock = threading.Lock()
-        self.scheduledTaskRequested.connect(self._runScheduledTasks)
+        self._scheduled = False
+        self.scheduledTaskRequested.connect(
+            self._runScheduledTasks, Qt.ConnectionType.QueuedConnection
+        )
 
     def addTask(self, task: Callable[..., Any], *args: Any, **kwargs: Any) -> None:
         with self._scheduled_tasks_lock:
             self._scheduled_tasks.append((task, args, kwargs))
+            if self._scheduled:
+                return
+            self._scheduled = True
         self.scheduledTaskRequested.emit()
+
+    def runStep(self, steps: Iterator[None]) -> None:
+        try:
+            next(steps)
+        except StopIteration:
+            return
+        self.addTask(self.runStep, steps)
 
     def _runScheduledTasks(self) -> None:
         with self._scheduled_tasks_lock:
-            if not self._scheduled_tasks:
+            queue_next = len(self._scheduled_tasks) > 1
+            self._scheduled = queue_next
+        if queue_next:
+            self.scheduledTaskRequested.emit()
+        deadline = time.perf_counter() + 0.003
+        while True:
+            with self._scheduled_tasks_lock:
+                if not self._scheduled_tasks:
+                    return
+                task, args, kwargs = self._scheduled_tasks.popleft()
+            try:
+                task(*args, **kwargs)
+            except Exception:
+                self._logger.exception('scheduled task failed')
+            if time.perf_counter() >= deadline:
                 return
-            task, args, kwargs = self._scheduled_tasks.pop(0)
-            has_more = bool(self._scheduled_tasks)
-        try:
-            task(*args, **kwargs)
-        except Exception as e:
-            self._logger.exception('scheduled task failed')
-            self._logger.debug(e)
-        if has_more:
-            QTimer.singleShot(0, self.scheduledTaskRequested.emit)
 
 
 class AppContext:
@@ -128,3 +149,6 @@ class AppContext:
         **kwargs: Any,
     ) -> None:
         self._scheduled_task_runner.addTask(task, *args, **kwargs)
+
+    def addScheduledSteps(self, steps: Iterator[None]) -> None:
+        self.addScheduledTask(self._scheduled_task_runner.runStep, steps)

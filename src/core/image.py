@@ -1,8 +1,37 @@
+import logging
+import threading
+from collections.abc import Callable
 from functools import lru_cache
+from queue import SimpleQueue
 
 from PySide6.QtCore import QBuffer, QIODevice, QSize
 from PySide6.QtGui import QImage, QPixmap, Qt
 import numpy as np
+
+_logger = logging.getLogger(__name__)
+_image_tasks: SimpleQueue[Callable[[], None]] = SimpleQueue()
+_image_workers = 0
+_image_workers_lock = threading.Lock()
+
+
+def submitImageTask(task: Callable[[], None]) -> None:
+    global _image_workers
+
+    def run() -> None:
+        while True:
+            work = _image_tasks.get()
+            try:
+                work()
+            except Exception:
+                _logger.exception('image task failed')
+            finally:
+                del work
+
+    with _image_workers_lock:
+        if _image_workers < 4:
+            threading.Thread(target=run, daemon=True, name='southside-image').start()
+            _image_workers += 1
+    _image_tasks.put(task)
 
 
 def getAverageColor(pixmap: QPixmap) -> list[float]:

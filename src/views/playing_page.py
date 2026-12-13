@@ -556,7 +556,9 @@ class PlayingPage(QWidget):
                 has_translation and self.ctx.config.show_translation
             )
 
-    def _onRepaintTick(self, _):
+    def _onRepaintTick(self, _: float) -> None:
+        if not self.isVisible():
+            return
         self.buttons_expand.target_value = (
             1
             if QRect(
@@ -817,8 +819,6 @@ class PlayingPage(QWidget):
         if self._mwindow_obj.dp_expanded:
             self._mwindow_obj.togglePlayingPageExpand()
         self._mwindow_obj.contents_widget.setCurrentWidget(self.ctx.comments_page)
-        self.ctx.comments_page.page = 1
-        self.ctx.comments_page.cursor = '-1'
         self.ctx.comments_page.loadComments()
 
     def _lyricVideoSources(self, song: SongStorable) -> LyricVideoSources:
@@ -956,6 +956,7 @@ class PlayingPage(QWidget):
     def _onPostPlayStorable(self, song: SongStorable) -> None:
         if self.cur is not None and self.cur.storable.id != song.id:
             return
+        self.artists_label.setText(_artists_text(song))
         self.sendSongCoverAndInfo()
 
     def _onPlaybackLyricsUpdated(self, song: SongStorable) -> None:
@@ -971,7 +972,7 @@ class PlayingPage(QWidget):
         if title == tr('playing_manager.warning'):
             InfoBar.warning(title, message, parent=self._mwindow_obj)
         else:
-            ErrorPopupWindow(message, parent=self._mwindow_obj, title=title).exec()
+            ErrorPopupWindow(message, parent=self._mwindow_obj, title=title).open()
 
     def sendSongCoverAndInfo(self) -> None:
         if not self._ws_handler.is_open:

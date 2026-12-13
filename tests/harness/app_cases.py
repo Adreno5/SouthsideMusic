@@ -542,6 +542,7 @@ def runCase(
         from unittest.mock import patch
         from ncm.apis import cloudsearch
         from core.backend import getBackend
+        from core.http_backend import ApiError
 
         original_search = cloudsearch.getSearchResult
 
@@ -571,7 +572,7 @@ def runCase(
                 assert playlists and all(
                     folder.id and folder.folder_name for folder in playlists
                 )
-        except (requests.ConnectionError, requests.Timeout) as error:
+        except (requests.ConnectionError, requests.Timeout, ApiError) as error:
             raise unittest.SkipTest('NetEase unavailable: ' + str(error)) from error
         except requests.HTTPError as error:
             if error.response is not None and error.response.status_code in (

@@ -895,6 +895,9 @@ class MusicServiceBackend(ABC):
     def getTrackLyrics(self, track_id: int | str) -> TrackLyricsInfo: ...
 
     @abstractmethod
+    def getPublicTrackLyrics(self, track_id: int | str) -> TrackLyricsInfo: ...
+
+    @abstractmethod
     def userPrivilegeLevel(self) -> int: ...
 
     @abstractmethod

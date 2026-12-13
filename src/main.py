@@ -106,7 +106,9 @@ from core.favorites import favorites_manager, saveFavorites
 from core.icons import refreshBoundIcons
 from core.llm import LLM
 from core.audio_player import AudioPlayer
+from core.api_server import ApiServer
 from core.backend import initBackend
+from core.http_backend import HttpBackend
 from core.netease_backend import NeteaseCloudMusicBackend
 from core.playing_manager import PlayingManager
 from core import theme as themeModule
@@ -154,6 +156,9 @@ def atExitListener() -> None:
     if playing_manager is not None:
         playing_manager.shutdownWorkers()
     context.ws_server.stop(shutdown_json_sender=True)
+    api_server_obj = globals().get('api_server')
+    if api_server_obj is not None:
+        api_server_obj.stop()
     shutdownComputeWorker()
 
     if playing_manager is not None:
@@ -211,6 +216,7 @@ subprocess.Popen = patched_popen  # type: ignore
 subprocess.call = patched_call  # type: ignore
 
 mwindow: MainWindow | None = None
+api_server: ApiServer | None = None
 lock: threading.Lock = threading.Lock()
 
 event_bus._lw = launchwindow
@@ -478,10 +484,13 @@ event_bus.subscribe(
 
 
 def southsideMusic() -> None:
+    global api_server
     assert launchwindow is not None
     launchwindow.subtitle('Phase 1 (start core...)')
 
-    backend = NeteaseCloudMusicBackend()
+    api_server = ApiServer(NeteaseCloudMusicBackend())
+    api_server.start()
+    backend = HttpBackend(api_server.url, api_server.token)
     initBackend(backend)
 
     launchwindow.subtitle('Writting login information...')

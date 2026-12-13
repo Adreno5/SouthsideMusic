@@ -15,6 +15,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 
 from core import lyric_sources as sources
 from core.lyric_sources import _qqBody, _tagText
+from core.models import TrackLyricsInfo
+from core.netease_backend import NeteaseCloudMusicBackend
 
 QQ_XML = (
     '<command-lable-xwl78-qq-music><cmd value="1031"><result>0</result>'
@@ -288,16 +290,33 @@ def test_lrclib_fetch_uses_selected_id() -> None:
     assert get.call_args.args[0] == 'https://lrclib.net/api/get/3'
 
 
-def test_netease_public_uses_encrypted_word_lyric_endpoint() -> None:
+def test_netease_public_uses_backend() -> None:
+    backend = Mock()
+    backend.getPublicTrackLyrics.return_value = TrackLyricsInfo(
+        lyric='[00:01.000]hello',
+        translated_lyric='[00:01.000]旧',
+        yrc_lyric='[1000,500](1000,500,0)hello',
+        ytlrc_lyric='[00:01.000]新',
+    )
+    with patch('core.backend.getBackend', return_value=backend):
+        raw = sources._fetchNeteasePublic('42', _cancel())
+    assert raw is not None and raw.has_word and raw.translations == ['新']
+    backend.getPublicTrackLyrics.assert_called_once_with('42')
+
+
+def test_netease_public_backend_uses_encrypted_word_lyric_endpoint() -> None:
     response = _response({
         'lrc': {'lyric': '[00:01.000]hello'},
         'yrc': {'lyric': '[1000,500](1000,500,0)hello'},
         'tlyric': {'lyric': '[00:01.000]旧'},
         'ytlrc': {'lyric': '[00:01.000]新'},
     })
-    with patch.object(sources.requests, 'post', return_value=response) as post:
-        raw = sources._fetchNeteasePublic('42', _cancel())
-    assert raw is not None and raw.has_word and raw.translations == ['新']
+    with patch('core.netease_backend.requests.post', return_value=response) as post:
+        info = NeteaseCloudMusicBackend().getPublicTrackLyrics('42')
+    assert info.lyric == '[00:01.000]hello'
+    assert info.yrc_lyric == '[1000,500](1000,500,0)hello'
+    assert info.translated_lyric == '[00:01.000]旧'
+    assert info.ytlrc_lyric == '[00:01.000]新'
     assert (
         post.call_args.args[0] == 'https://interface3.music.163.com/eapi/song/lyric/v1'
     )

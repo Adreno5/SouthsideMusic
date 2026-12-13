@@ -1,11 +1,17 @@
 from __future__ import annotations
 
 from datetime import datetime
+import hashlib
 import json
 import logging
+import secrets
 import time
 import urllib.parse
 from typing import Any, Literal
+
+from Crypto.Cipher import AES
+from Crypto.Util.Padding import pad
+import requests
 
 import ncm
 from ncm import apis
@@ -451,6 +457,75 @@ class NeteaseCloudMusicBackend(MusicServiceBackend):
             translated_lyric=translated_lyric,
             yrc_lyric=yrc_lyric,
             ytlrc_lyric=ytlrc_lyric,
+        )
+
+    def getPublicTrackLyrics(self, track_id: int | str) -> TrackLyricsInfo:
+        header = {
+            '__csrf': '',
+            'appver': '8.0.0',
+            'buildver': str(int(time.time())),
+            'channel': '',
+            'deviceId': '',
+            'mobilename': '',
+            'resolution': '1920x1080',
+            'os': 'android',
+            'osver': '',
+            'requestId': f'{int(time.time() * 1000)}_{secrets.randbelow(1000):04d}',
+            'versioncode': '140',
+            'MUSIC_U': '',
+        }
+        payload = json.dumps(
+            {
+                'id': track_id,
+                'cp': 'false',
+                'lv': '0',
+                'kv': '0',
+                'tv': '0',
+                'rv': '0',
+                'yv': '0',
+                'ytv': '0',
+                'yrv': '0',
+                'csrf_token': '',
+                'header': json.dumps(header, separators=(',', ':')),
+            },
+            separators=(',', ':'),
+        )
+        path = '/api/song/lyric/v1'
+        digest = hashlib.md5(
+            f'nobody{path}use{payload}md5forencrypt'.encode()
+        ).hexdigest()
+        plaintext = f'{path}-36cd479b6b5-{payload}-36cd479b6b5-{digest}'.encode()
+        encrypted = AES.new(b'e82ckenh8dichen8', AES.MODE_ECB).encrypt(
+            pad(plaintext, 16)
+        )
+        response = requests.post(
+            'https://interface3.music.163.com/eapi/song/lyric/v1',
+            data={'params': encrypted.hex().upper()},
+            headers={
+                'User-Agent': (
+                    'Mozilla/5.0 (Linux; Android 9; PCT-AL10) AppleWebKit/537.36 '
+                    '(KHTML, like Gecko) Chrome/70.0.3538.64 '
+                    'HuaweiBrowser/10.0.3.311 Mobile Safari/537.36'
+                ),
+                'Referer': 'https://music.163.com/',
+                'Cookie': '; '.join(f'{key}={value}' for key, value in header.items()),
+            },
+            timeout=6,
+        )
+        response.raise_for_status()
+        data = response.json()
+        if not isinstance(data, dict):
+            return TrackLyricsInfo('', '', '', '')
+
+        def block(name: str) -> str:
+            value = data.get(name)
+            return str(value.get('lyric') or '') if isinstance(value, dict) else ''
+
+        return TrackLyricsInfo(
+            lyric=block('lrc'),
+            translated_lyric=block('tlyric'),
+            yrc_lyric=block('yrc'),
+            ytlrc_lyric=block('ytlrc'),
         )
 
     def userPrivilegeLevel(self) -> int:

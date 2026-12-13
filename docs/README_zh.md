@@ -269,6 +269,7 @@ Southside Music 会在本机 `15489` 端口启动 WebSocket 服务。连接会�
 ## 文档
 
 - [Music bridge protocol](music_bridge_protocol.md) - Southside Music 与 SouthsideClient 之间的数据包约定
+- [本地音乐 API](local_api.md) - PySide6 前端与音乐服务后端之间的回环 HTTP 约定
 - [NetEase PC API notes](netease-pc-api.md) - 网易云音乐 PC 客户端接口协议记录，用于对齐内置 `ncm` 客户端
 - [隐私政策](privacy_policy.md) 与 [服务条款](terms_of_service.md)
 - [SouthsideMusic Story](SouthsideMusic_Story.md) - 项目是怎么走到今天的

@@ -269,6 +269,7 @@ Settings use a compact default view. Enable **Advanced Settings** to expose deta
 ## Documentation
 
 - [Music bridge protocol](music_bridge_protocol.md) - packet contract between Southside Music and SouthsideClient
+- [Local music API](local_api.md) - loopback HTTP contract between the PySide6 UI and the music service backend
 - [NetEase PC API notes](netease-pc-api.md) - Chinese protocol record of the official desktop client, used to align the bundled `ncm` client
 - [Privacy policy](privacy_policy.md) and [Terms of service](terms_of_service.md)
 - [SouthsideMusic Story](SouthsideMusic_Story.md) - how the project came together

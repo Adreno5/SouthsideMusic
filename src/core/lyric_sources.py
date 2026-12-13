@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import base64
 import ctypes
-import hashlib
 import html
 import json
 import logging
@@ -18,8 +17,6 @@ from typing import Any, NamedTuple
 from uuid import uuid4
 
 import requests
-from Crypto.Cipher import AES
-from Crypto.Util.Padding import pad
 
 from core.lyric_formats import (
     LyricLine,
@@ -556,65 +553,14 @@ def _fetchNeteaseNcm(netease_id: str, cancel: threading.Event) -> _Raw | None:
 def _fetchNeteasePublic(netease_id: str, cancel: threading.Event) -> _Raw | None:
     if not netease_id or cancel.is_set():
         return None
-    header = {
-        '__csrf': '',
-        'appver': '8.0.0',
-        'buildver': str(int(time.time())),
-        'channel': '',
-        'deviceId': '',
-        'mobilename': '',
-        'resolution': '1920x1080',
-        'os': 'android',
-        'osver': '',
-        'requestId': f'{int(time.time() * 1000)}_{secrets.randbelow(1000):04d}',
-        'versioncode': '140',
-        'MUSIC_U': '',
-    }
-    payload = json.dumps(
-        {
-            'id': netease_id,
-            'cp': 'false',
-            'lv': '0',
-            'kv': '0',
-            'tv': '0',
-            'rv': '0',
-            'yv': '0',
-            'ytv': '0',
-            'yrv': '0',
-            'csrf_token': '',
-            'header': json.dumps(header, separators=(',', ':')),
-        },
-        separators=(',', ':'),
-    )
-    path = '/api/song/lyric/v1'
-    digest = hashlib.md5(f'nobody{path}use{payload}md5forencrypt'.encode()).hexdigest()
-    plaintext = f'{path}-36cd479b6b5-{payload}-36cd479b6b5-{digest}'.encode()
-    encrypted = AES.new(b'e82ckenh8dichen8', AES.MODE_ECB).encrypt(pad(plaintext, 16))
-    response = requests.post(
-        'https://interface3.music.163.com/eapi/song/lyric/v1',
-        data={'params': encrypted.hex().upper()},
-        headers={
-            'User-Agent': (
-                'Mozilla/5.0 (Linux; Android 9; PCT-AL10) AppleWebKit/537.36 '
-                '(KHTML, like Gecko) Chrome/70.0.3538.64 '
-                'HuaweiBrowser/10.0.3.311 Mobile Safari/537.36'
-            ),
-            'Referer': 'https://music.163.com/',
-            'Cookie': '; '.join(f'{key}={value}' for key, value in header.items()),
-        },
-        timeout=_TIMEOUT,
-    )
-    response.raise_for_status()
-    data = response.json()
-    if not isinstance(data, dict):
-        return None
+    from core.backend import getBackend
 
-    def block(name: str) -> str:
-        value = data.get(name)
-        return str(value.get('lyric') or '') if isinstance(value, dict) else ''
-
+    info = getBackend().getPublicTrackLyrics(netease_id)
     return _neteaseRaw(
-        'netease-public', block('lrc'), block('yrc'), block('ytlrc') or block('tlyric')
+        'netease-public',
+        info.lyric or '',
+        info.yrc_lyric or '',
+        info.ytlrc_lyric or info.translated_lyric or '',
     )
 
 

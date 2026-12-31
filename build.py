@@ -103,6 +103,13 @@ def _prune_windows(raw: Path) -> None:
     site = raw / 'python' / 'Lib' / 'site-packages'
     for pattern in ('*.dist-info', '*.egg-info', 'tests', 'test', 'docs', 'examples'):
         for path in site.glob(pattern):
+            if path.name.lower().startswith((
+                'pyside6-',
+                'pyside6_addons-',
+                'pyside6_essentials-',
+                'shiboken6-',
+            )):
+                continue
             shutil.rmtree(path, ignore_errors=True)
     for path in (site / 'PySide6').glob('*.pdb'):
         path.unlink(missing_ok=True)

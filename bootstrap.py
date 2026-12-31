@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import filecmp
 import gzip
 import hashlib
 import html
@@ -404,6 +405,11 @@ class RequirementInfo:
     version: str
     specifier: str
 
+    def wheelLabel(self, python_exe: Path) -> str:
+        if python_exe == FREE_THREADED_PYTHON_EXE:
+            return f'{self.name} (no-GIL)'
+        return self.name
+
 
 def stagedWheelPath(wheel: WheelFile) -> Path:
     """Where a wheel downloaded for its metadata is kept for reuse.
@@ -429,6 +435,7 @@ class WheelFile:
     staged_path: Path | None = None
     metadata_url: str = ''
     metadata_hash: str = ''
+    on_progress: Callable[[int | None], None] | None = None
 
 
 class WheelIndex:
@@ -811,14 +818,7 @@ class WheelIndex:
                     or not looksLikeWheel(reuse)
                     or not verifyWheelHash(reuse, wheel.sha256)
                 ):
-                    downloadWheelTo(
-                        wheel.url,
-                        reuse,
-                        wheel.filename,
-                        threading.Lock(),
-                        {},
-                        wheel.sha256,
-                    )
+                    downloadWheelTo(wheel, reuse, wheel.filename)
                 source = reuse
                 wheel.staged_path = reuse
             archive = zipfile.ZipFile(source)
@@ -1451,7 +1451,9 @@ class PipelineBoard(QWidget):
             stage = 'done'
         self._invoke(self._applyMove, name, stage, detail)
 
-    def _applyMove(self, name: str, stage: str, detail: str) -> None:
+    def _applyMove(
+        self, name: str, stage: str, detail: str, percent: float | None = None
+    ) -> None:
         target = self._pools[stage]
         chip = self._chips.get(name)
         new_chip = chip is None
@@ -1485,7 +1487,36 @@ class PipelineBoard(QWidget):
         for pool in self._pools.values():
             if name in pool.chips and pool is not target:
                 pool.removeChip(name)
+        bar = chip.findChild(QProgressBar)
+        if stage == 'download':
+            if bar is None:
+                bar = QProgressBar(chip)
+                bar.setObjectName('wheelProgress')
+                bar.setTextVisible(False)
+                bar.setFixedHeight(3)
+                bar.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+                layout = QVBoxLayout(chip)
+                layout.setContentsMargins(0, 0, 0, 0)
+                layout.addWidget(bar, 0, Qt.AlignmentFlag.AlignBottom)
+            if new_chip or stage_changed:
+                chip.setAlignment(
+                    Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop
+                )
+                chip.setMinimumWidth(54)
+                bar.show()
+            bar.setRange(0, 0 if percent is None else 100)
+            if percent is not None:
+                bar.setValue(int(percent))
+                detail = f'{detail} {bar.value()}%'
+        elif bar is not None:
+            bar.hide()
+            chip.setAlignment(
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+            )
+            chip.setMinimumWidth(0)
         chip.setToolTip(f'{name}\n{detail}' if detail else name)
+        if stage == 'download' and not new_chip and not stage_changed:
+            return
         style_key = (
             'error'
             if stage == 'done'
@@ -1559,8 +1590,8 @@ class PipelineBoard(QWidget):
         self.movePackage(name, 'download', 'Downloading')
         return 1
 
-    def updateSlot(self, name: str, percent: float, text: str = '') -> None:
-        self.movePackage(name, 'download', text or 'Downloading')
+    def updateSlot(self, name: str, percent: float | None, text: str = '') -> None:
+        self._invoke(self._applyMove, name, 'download', text or 'Downloading', percent)
 
     def releaseSlot(self, name: str) -> None:
         self.movePackage(name, 'done', 'Complete')
@@ -1910,18 +1941,20 @@ def fetchBytes(
 
 
 def downloadWheelTo(
-    url: str,
+    wheel: WheelFile,
     target: Path,
     package_name: str,
-    lock: threading.Lock,
-    current: dict[str, int],
-    sha256: str = '',
+    lock: threading.Lock | None = None,
+    current: dict[str, int] | None = None,
 ) -> None:
     """Stream a wheel to disk, publishing the byte count as it arrives.
 
     Tries the canonical mirror list as well, because several mirrors refuse the
     artifact URLs their own index advertises.
     """
+    url = wheel.url
+    sha256 = wheel.sha256
+    on_progress = wheel.on_progress
     host = _hostOf(url)
     if host:
         _INDEX_HOST[0] = host
@@ -1945,16 +1978,27 @@ def downloadWheelTo(
                 urlopen(request, timeout=pipTimeoutSeconds()) as response,
                 temporary.open('wb') as handle,
             ):
+                length = response.headers.get('Content-Length', '')
+                total = (int(length) if length.isdigit() else 0) or wheel.size
+                percent = 0
+                if on_progress:
+                    on_progress(0 if total > 0 else None)
                 while True:
-                    block = response.read(1024 * 1024)
+                    block = response.read(64 * 1024)
                     if not block:
                         break
                     handle.write(block)
                     if digest is not None:
                         digest.update(block)
                     received += len(block)
-                    with lock:
-                        current[package_name] = received
+                    if lock is not None and current is not None:
+                        with lock:
+                            current[package_name] = received
+                    if on_progress and total > 0:
+                        progress = min(99, received * 100 // total)
+                        if progress != percent:
+                            percent = progress
+                            on_progress(percent)
             temporary.replace(target)
             candidate_host = _hostOf(candidate)
             if not looksLikeWheel(target):
@@ -1983,12 +2027,15 @@ def downloadWheelTo(
                         'downloading wheels through %s',
                         candidate_host,
                     )
+            if on_progress:
+                on_progress(100)
             return
         except Exception as e:
             last_error = e
             temporary.unlink(missing_ok=True)
-            with lock:
-                current[package_name] = 0
+            if lock is not None and current is not None:
+                with lock:
+                    current[package_name] = 0
             failed_host = _hostOf(candidate)
             if failed_host:
                 _DEAD_ARTIFACT_HOSTS.add(failed_host)
@@ -2334,11 +2381,11 @@ def _importFailureReason(output_lines: list[str], package_name: str = '') -> str
     return 'no output (the import crashed)'
 
 
-def getPySideRequirements(required: list[RequirementInfo]) -> list[RequirementInfo]:
+def getWebEngineRequirements(required: list[RequirementInfo]) -> list[RequirementInfo]:
     return [
         requirement
         for requirement in required
-        if normalizePackageName(requirement.name) in PYSIDE_REQUIREMENT_NAMES
+        if normalizePackageName(requirement.name) == 'pyside6-addons'
     ]
 
 
@@ -2434,9 +2481,18 @@ def installWheelArchive(wheel_path: Path, python_exe: Path) -> None:
             target = _wheelTarget(install_root, relative)
             target.parent.mkdir(parents=True, exist_ok=True)
             temporary = target.with_name(f'.{target.name}.{threading.get_ident()}.part')
-            with archive.open(info) as source, temporary.open('wb') as destination:
-                shutil.copyfileobj(source, destination, 1024 * 1024)
-            os.replace(temporary, target)
+            try:
+                with archive.open(info) as source, temporary.open('wb') as destination:
+                    shutil.copyfileobj(source, destination, 1024 * 1024)
+                try:
+                    os.replace(temporary, target)
+                except PermissionError:
+                    if not target.is_file() or not filecmp.cmp(
+                        temporary, target, shallow=False
+                    ):
+                        raise
+            finally:
+                temporary.unlink(missing_ok=True)
 
 
 @dataclass(frozen=True)
@@ -2460,6 +2516,11 @@ class WheelPipeline:
         self.python_exe = python_exe
         self.index = WheelIndex(mirror_url, python_exe, env=env)
         self.requirements = requirements
+        self._installed_qt = getInstalledVersionSets(
+            getInstalledPackages(
+                python_exe, env=env, names=list(PYSIDE_REQUIREMENT_NAMES)
+            )
+        )
         self.wheelhouse = wheelhouse
         self.env = env
         self.reset_pipeline = reset_pipeline
@@ -2486,11 +2547,9 @@ class WheelPipeline:
         self.wheelhouse.mkdir(parents=True, exist_ok=True)
         if self.reset_pipeline:
             self.window.resetPipeline([
-                requirement.name for requirement in self.requirements
+                requirement.wheelLabel(self.python_exe)
+                for requirement in self.requirements
             ])
-        else:
-            for requirement in self.requirements:
-                self.window.ensurePipelinePackage(requirement.name)
         for requirement in self.requirements:
             self._submitResolve(requirement)
         self._done.wait()
@@ -2540,8 +2599,9 @@ class WheelPipeline:
             if package in self._seen:
                 return
             self._seen.add(package)
-        self.window.ensurePipelinePackage(requirement.name)
-        self.window.updatePackageStage(requirement.name, 'queue', 'Waiting to resolve')
+        label = requirement.wheelLabel(self.python_exe)
+        self.window.ensurePipelinePackage(label)
+        self.window.updatePackageStage(label, 'queue', 'Waiting to resolve')
         self._submit(
             self.resolve_pool,
             self._resolveOne,
@@ -2551,7 +2611,9 @@ class WheelPipeline:
         )
 
     def _resolveOne(self, requirement: RequirementInfo) -> WheelFile | None:
-        self.window.updatePackageStage(requirement.name, 'resolve', 'Resolving')
+        self.window.updatePackageStage(
+            requirement.wheelLabel(self.python_exe), 'resolve', 'Resolving'
+        )
         cached = findCachedWheel(requirement, self.wheelhouse)
         if cached is not None and self.index.matchesTags(cached.name):
             return WheelFile(
@@ -2579,6 +2641,16 @@ class WheelPipeline:
         if not isinstance(wheel, WheelFile):
             self._fail(requirement, 'Wheel not found')
             return
+        if wheel.path is None:
+            label = requirement.wheelLabel(self.python_exe)
+
+            def reportProgress(percent: int | None) -> None:
+                if percent is None or percent == 0:
+                    self.window.updateStatusText(f'{label}: Downloading')
+                self.window.mwindow.updateSlot(label, percent)
+
+            wheel.on_progress = reportProgress
+            self.window.updatePackageStage(label, 'queue', 'Waiting to download')
         self._submit(
             self.resolve_pool,
             self._expandDependencies,
@@ -2609,7 +2681,13 @@ class WheelPipeline:
             package = normalizePackageName(name) if name else ''
             if not package or package in _STDLIB_NAMES:
                 continue
-            dependencies.append(RequirementInfo(name, '', requirementSpecifier(raw)))
+            specifier = requirementSpecifier(raw)
+            if any(
+                versionSpecifierAllows(specifier, version)
+                for version in self._installed_qt.get(package, ())
+            ):
+                continue
+            dependencies.append(RequirementInfo(name, '', specifier))
         return dependencies
 
     def _dependenciesReady(
@@ -2631,7 +2709,6 @@ class WheelPipeline:
                 self._submitResolve(requirement)
 
     def _submitDownload(self, requirement: RequirementInfo, wheel: WheelFile) -> None:
-        self.window.updatePackageStage(requirement.name, 'queue', 'Waiting to download')
         self._submit(
             self.download_pool,
             self._downloadOne,
@@ -2642,7 +2719,6 @@ class WheelPipeline:
         )
 
     def _downloadOne(self, requirement: RequirementInfo, wheel: WheelFile) -> Path:
-        self.window.updatePackageStage(requirement.name, 'download', 'Downloading')
         target = self.wheelhouse / wheel.filename
         with self._wheelLock(wheel):
             staged = wheel.staged_path
@@ -2657,15 +2733,11 @@ class WheelPipeline:
                 pass
             else:
                 target.unlink(missing_ok=True)
-                downloadWheelTo(
-                    wheel.url,
-                    target,
-                    requirement.name,
-                    threading.Lock(),
-                    {},
-                    wheel.sha256,
+                self.window.updatePackageStage(
+                    requirement.wheelLabel(self.python_exe), 'download', 'Downloading'
                 )
-        wheel.path = target
+                downloadWheelTo(wheel, target, requirement.name)
+            wheel.path = target
         return target
 
     def _wheelLock(self, wheel: WheelFile) -> threading.Lock:
@@ -2692,7 +2764,9 @@ class WheelPipeline:
         self._submitInstall(requirement, path)
 
     def _submitInstall(self, requirement: RequirementInfo, path: Path) -> None:
-        self.window.updatePackageStage(requirement.name, 'queue', 'Waiting to install')
+        self.window.updatePackageStage(
+            requirement.wheelLabel(self.python_exe), 'queue', 'Waiting to install'
+        )
         self._submit(
             self.install_pool,
             self._installOne,
@@ -2703,7 +2777,9 @@ class WheelPipeline:
         )
 
     def _installOne(self, requirement: RequirementInfo, path: Path) -> None:
-        self.window.updatePackageStage(requirement.name, 'install', 'Installing')
+        self.window.updatePackageStage(
+            requirement.wheelLabel(self.python_exe), 'install', 'Installing'
+        )
         installWheelArchive(path, self.python_exe)
 
     def _installed(self, future: Future[object], payload: object | None) -> None:
@@ -2717,12 +2793,16 @@ class WheelPipeline:
         except Exception as error:
             self._fail(requirement, f'Install failed: {error}')
             return
-        self.window.updatePackageStage(requirement.name, 'done', 'Complete')
+        self.window.updatePackageStage(
+            requirement.wheelLabel(self.python_exe), 'done', 'Complete'
+        )
 
     def _fail(self, requirement: RequirementInfo, detail: str) -> None:
         with self._lock:
             self._failed[normalizePackageName(requirement.name)] = requirement
-        self.window.updatePackageStage(requirement.name, 'done', detail)
+        self.window.updatePackageStage(
+            requirement.wheelLabel(self.python_exe), 'done', detail
+        )
         _logger.warning('%s: %s', requirement.name, detail)
 
 
@@ -2937,7 +3017,6 @@ class BootstrapWindow(QWidget):
 
         self._gil_installed: list[RequirementInfo] | None = None
         self._gil_unsatisfied: list[RequirementInfo] | None = None
-        self._gil_pyside_incomplete: bool | None = None
         self._ft_runtime_ok: bool | None = None
         self._ft_installed: list[RequirementInfo] | None = None
         self._ft_unsatisfied: list[RequirementInfo] | None = None
@@ -3028,6 +3107,10 @@ class BootstrapWindow(QWidget):
             'border-radius: 2px; }'
             f'QProgressBar#bootstrapBusy::chunk {{ background: {indicator}; '
             'border-radius: 2px; }'
+            'QProgressBar#wheelProgress { background: rgba(128, 128, 128, 55); border: none; '
+            'border-radius: 1px; }'
+            f'QProgressBar#wheelProgress::chunk {{ background: {muted}; '
+            'border-radius: 1px; }'
             f'QComboBox, QPushButton {{ background: {input_color}; '
             f'color: {text_color}; border: 1px solid {border}; '
             'border-radius: 4px; min-height: 26px; padding: 0 8px; }'
@@ -3110,12 +3193,10 @@ class BootstrapWindow(QWidget):
 
     def showMirrorChoice(self) -> None:
         packages = [requirement.name for requirement in self._gil_unsatisfied or []]
-        if self._gil_pyside_incomplete:
-            packages.extend(
-                requirement.name
-                for requirement in getPySideRequirements(getRequirements())
-            )
-        packages.extend(requirement.name for requirement in self._ft_unsatisfied or [])
+        packages.extend(
+            requirement.wheelLabel(FREE_THREADED_PYTHON_EXE)
+            for requirement in self._ft_unsatisfied or []
+        )
         self._showPipeline(list(dict.fromkeys(packages)))
         self.updateStatusText(self._text('choosing_mirror'))
         self.mirror_choice.show()
@@ -3175,7 +3256,6 @@ class BootstrapWindow(QWidget):
                 reinstall_pyside=True,
                 installed=self._gil_installed,
                 unsatisfied=self._gil_unsatisfied,
-                pyside_incomplete=self._gil_pyside_incomplete,
                 pipeline_reset=False,
             )
             ft_future = executor.submit(
@@ -3266,7 +3346,6 @@ class BootstrapWindow(QWidget):
         import_checks: dict[str, str] | None = None,
         installed: list[RequirementInfo] | None = None,
         unsatisfied: list[RequirementInfo] | None = None,
-        pyside_incomplete: bool | None = None,
         pipeline_reset: bool = True,
     ) -> bool:
         self.updateStatusText(self._text('runtime_install', runtime=runtime_name))
@@ -3288,16 +3367,17 @@ class BootstrapWindow(QWidget):
                 unsatisfied
                 + getMissingImports(python_exe, required, import_checks, env=env)
             )
-        if pyside_incomplete is None:
-            pyside_incomplete = (
-                reinstall_pyside
-                and site_packages is not None
-                and not isFullPySideInstalled(site_packages)
+        if (
+            not prechecked_unsatisfied
+            and reinstall_pyside
+            and site_packages is not None
+            and not isFullPySideInstalled(site_packages)
+        ):
+            unsatisfied = mergeRequirements(
+                unsatisfied + getWebEngineRequirements(required)
             )
-        if not unsatisfied and not pyside_incomplete:
+        if not unsatisfied:
             return True
-
-        success = True
 
         installed_versions = getInstalledVersionSets(installed)
         for requirement in required:
@@ -3311,58 +3391,23 @@ class BootstrapWindow(QWidget):
             else:
                 self.updateStatus(requirement.name, 'Waiting')
 
-        if unsatisfied:
-            self.removeConflictingVersions(
-                python_exe,
-                unsatisfied,
-                installed,
-                required,
-                env=env,
-            )
-            returncode = self.runFastPipInstall(
-                python_exe,
-                mirror_url,
-                unsatisfied,
-                install_args
-                if install_args is not None
-                else [getRequirementSpec(requirement) for requirement in unsatisfied],
-                env=env,
-                reset_pipeline=pipeline_reset,
-            )
-            if returncode == 0:
-                for requirement in required:
-                    self.updateStatus(requirement.name, 'Installed')
-            else:
-                success = False
-
-        if pyside_incomplete:
-            pyside_requirements = getPySideRequirements(required)
-            for requirement in pyside_requirements:
-                self.updateStatus(requirement.name, 'Uninstalling')
-            self.runPipUninstall(
-                python_exe,
-                [requirement.name for requirement in pyside_requirements],
-                env=env,
-            )
-            for requirement in pyside_requirements:
-                self.updateStatus(requirement.name, 'Uninstalled')
-            returncode = self.runFastPipInstall(
-                python_exe,
-                mirror_url,
-                pyside_requirements,
-                [
-                    getRequirementSpec(requirement)
-                    for requirement in pyside_requirements
-                ],
-                env=env,
-                reset_pipeline=pipeline_reset and not unsatisfied,
-            )
-            if returncode == 0:
-                for requirement in pyside_requirements:
-                    self.updateStatus(requirement.name, 'Installed')
-            else:
-                success = False
-        return success
+        self.removeConflictingVersions(
+            python_exe, unsatisfied, installed, required, env=env
+        )
+        returncode = self.runFastPipInstall(
+            python_exe,
+            mirror_url,
+            unsatisfied,
+            install_args
+            if install_args is not None
+            else [getRequirementSpec(requirement) for requirement in unsatisfied],
+            env=env,
+            reset_pipeline=pipeline_reset,
+        )
+        if returncode == 0:
+            for requirement in required:
+                self.updateStatus(requirement.name, 'Installed')
+        return returncode == 0
 
     def removeConflictingVersions(
         self,
@@ -3500,9 +3545,7 @@ class BootstrapWindow(QWidget):
             )
             missing = mergeRequirements(missing + ft_missing)
         if not isFullPySideInstalled():
-            missing = mergeRequirements(
-                missing + getPySideRequirements(getRequirements())
-            )
+            missing = mergeRequirements(missing + getWebEngineRequirements(required))
         return missing
 
     def emitInstallProgress(self, value: int, text: str) -> None:
@@ -4212,12 +4255,11 @@ class BootstrapWindow(QWidget):
                     expected.get(requirement.name, 0),
                 )
                 downloadWheelTo(
-                    wheel.url,
+                    wheel,
                     target,
                     requirement.name,
                     progress_lock,
                     current,
-                    wheel.sha256,
                 )
                 with progress_lock:
                     current[requirement.name] = target.stat().st_size
@@ -4560,6 +4602,14 @@ class BootstrapWindow(QWidget):
         package_names: list[str],
         env: dict[str, str] | None = None,
     ) -> int:
+        if python_exe == PYTHON_EXE:
+            package_names = [
+                name
+                for name in package_names
+                if normalizePackageName(name) not in {'shiboken6', 'pyside6-essentials'}
+            ]
+            if not package_names:
+                return 0
         ensurePipCacheDirs()
         popen = subprocess.Popen(
             [
@@ -4860,10 +4910,13 @@ class BootstrapWindow(QWidget):
             PYTHON_EXE, names=[requirement.name for requirement in required]
         )
         unsatisfied = getUnsatisfiedRequirements(installed, required)
-        pyside_incomplete = not isFullPySideInstalled()
+        if not isFullPySideInstalled():
+            _logger.info('PySide6 WebEngine files need repair')
+            unsatisfied = mergeRequirements(
+                unsatisfied + getWebEngineRequirements(required)
+            )
         self._gil_installed = installed
         self._gil_unsatisfied = unsatisfied
-        self._gil_pyside_incomplete = pyside_incomplete
         self.mwindow.reportParallel(1, 2)
 
         ft_unsatisfied: list[RequirementInfo] = []
@@ -4915,7 +4968,7 @@ class BootstrapWindow(QWidget):
             )
 
         _logger.info(f'{len(installed)} installed, {len(required)} required')
-        if not unsatisfied and not pyside_incomplete and not ft_unsatisfied:
+        if not unsatisfied and not ft_unsatisfied:
             _logger.info('all requirements satisfied')
             self.endPhase()
             self.beginPhase('start')
@@ -4927,15 +4980,7 @@ class BootstrapWindow(QWidget):
             _logger.info(
                 '%d no-GIL requirements need install/update', len(ft_unsatisfied)
             )
-        if pyside_incomplete:
-            _logger.info('PySide6 needs install overwrite to restore full files')
-
-        pyside_download_count = (
-            len(getPySideRequirements(required)) if pyside_incomplete else 0
-        )
-        self._download_total = (
-            len(unsatisfied) + len(ft_unsatisfied) + pyside_download_count
-        )
+        self._download_total = len(unsatisfied) + len(ft_unsatisfied)
         self._download_completed = 0
         self._download_progress.clear()
         self._download_active.clear()

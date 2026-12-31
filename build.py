@@ -319,7 +319,10 @@ def _install_uv_runtime(request: str, dest: Path) -> Path:
     roots = [
         path
         for path in install_dir.iterdir()
-        if path.is_dir() and not path.name.startswith('.')
+        if path.is_dir()
+        and not path.is_symlink()
+        and not path.is_junction()
+        and not path.name.startswith('.')
     ]
     if not roots:
         raise RuntimeError(f'uv did not install Python {request} into {install_dir}')

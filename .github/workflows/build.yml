@@ -189,10 +189,13 @@ jobs:
         shell: bash
         run: |
           test -x build.result/raw/python/bin/python3
+          test ! -L build.result/raw/python
+          test -d build.result/raw/python/lib/python3.14/site-packages/PySide6
           test -f build.result/raw/src/main.py
           test -x build.result/raw/launcher/Launch
           QT_QPA_PLATFORM=offscreen build.result/raw/python/bin/python3 -c "import PySide6.QtWidgets, numpy, scipy, sounddevice; print('runtime imports ok')"
           if [ -x build.result/raw/freethreaded_python/bin/python3 ]; then
+            test ! -L build.result/raw/freethreaded_python
             build.result/raw/freethreaded_python/bin/python3 -c "import sys, numpy, scipy; assert not sys._is_gil_enabled(); print('worker imports ok')"
           fi
           deb=$(ls build.result/*_linux_*.deb | head -n1)

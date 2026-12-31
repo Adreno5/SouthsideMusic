@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ctypes
 import filecmp
 import gzip
 import hashlib
@@ -359,34 +360,33 @@ MIRROR_LABELS_ZH: dict[str, str] = {
 }
 
 
+def hideInheritedConsole() -> None:
+    if os.name != 'nt' or not PYTHON_EXE.is_file():
+        return
+    kernel32 = ctypes.windll.kernel32
+    hwnd = kernel32.GetConsoleWindow()
+    if not hwnd:
+        return
+    process_ids = (ctypes.c_uint32 * 8)()
+    if kernel32.GetConsoleProcessList(process_ids, 8) <= 2:
+        ctypes.windll.user32.ShowWindow(hwnd, 0)
+
+
 def runMain() -> None:
     bwindow.task.emit(bwindow.hide)
 
     _logger.debug('spawning main: %s %s', PYTHON_EXE, MAIN_SCRIPT)
+    creationflags = 0
+    if os.name == 'nt':
+        creationflags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
     proc = subprocess.Popen(
         [str(PYTHON_EXE), str(MAIN_SCRIPT)],
         # The app root, not src/: main.py reads fonts/, icons/ and data/ through
         # relative paths. MAIN_SCRIPT is absolute and main.py puts its own folder
         # on sys.path, so imports do not depend on this.
         cwd=str(SCRIPT_DIR),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        bufsize=1,
-        universal_newlines=True,
+        creationflags=creationflags,
     )
-    if not proc.stdout:
-        bwindow.task.emit(app.quit)
-        return
-    for line in proc.stdout:
-        stream = sys.stdout
-        if stream is None:
-            continue
-        try:
-            stream.write(line.strip() + '\n')
-            stream.flush()
-        except (OSError, ValueError):
-            pass
     proc.wait()
     if proc.returncode != 0:
         _logger.error('main.py exited with code %d', proc.returncode)
@@ -4990,6 +4990,7 @@ class BootstrapWindow(QWidget):
 
 
 if __name__ == '__main__':
+    hideInheritedConsole()
     app = QApplication([])
     bwindow = BootstrapWindow()
     bwindow.allDone.connect(runMain)

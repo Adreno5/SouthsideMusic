@@ -177,6 +177,8 @@ jobs:
           foreach ($path in $required) {
             if (-not (Test-Path $path)) { throw "缺少产物: $path" }
           }
+          $runtime = Get-Item (Join-Path $app 'Contents/Resources/app/python')
+          if ($runtime.LinkType) { throw 'macOS 应用的 Python 运行时不能是链接' }
           $env:QT_QPA_PLATFORM = 'offscreen'
           & (Join-Path $app 'Contents/Resources/app/python/bin/python3') -c "import PySide6.QtWidgets, numpy, scipy, sounddevice; print('runtime imports ok')"
           if ($LASTEXITCODE -ne 0) { throw '打包运行时导入失败' }

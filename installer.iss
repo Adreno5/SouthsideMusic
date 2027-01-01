@@ -1,5 +1,5 @@
 #define AppName "Southside Music"
-#define AppVersion "v55"
+#define AppVersion "v56"
 #define AppPublisher "Adreno9135"
 #define AppURL "https://github.com/Adreno5/SouthsideMusic"
 #define AppExeName "Launch.exe"

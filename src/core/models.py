@@ -504,15 +504,23 @@ class SongStorable:
             'yrc_lyric': data.get('yrc_lyric', ''),
             'ytlrc_lyric': data.get('ytlrc_lyric', ''),
         }
-        from core.whisper_lyrics import matchesWhisperLyrics
+        if lyrics['yrc_lyric']:
+            from core.lyrics_recognition import matchesRecognitionLyrics
+            from core.whisper_lyrics import matchesWhisperLyrics
 
-        if lyrics['yrc_lyric'] and matchesWhisperLyrics(self, lyrics):
-            return empty
+            if matchesWhisperLyrics(self, lyrics) or matchesRecognitionLyrics(
+                self, lyrics
+            ):
+                return empty
         return lyrics
 
     def getLyrics(self) -> dict[str, str]:
         from core.config import cfg
 
+        if cfg.local_lyrics_enabled:
+            from core.lyrics_recognition import readRecognitionLyrics
+
+            return readRecognitionLyrics(self)
         if cfg.whisper_enabled:
             from core.whisper_lyrics import readWhisperLyrics
 

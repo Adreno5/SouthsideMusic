@@ -18,11 +18,17 @@ from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-import psutil
 import requests
 
 from core.config import cfg
 from core.lyric_formats import LyricLine, LyricWord, parseYrc, toLrc, toYrc
+from core.onnx_runtime import (
+    getOnnxRuntimeHardware,
+    installLock,
+    installOnnxRuntime,
+    isOnnxRuntimeReady,
+    runtimePath as onnxRuntimePath,
+)
 
 if TYPE_CHECKING:
     from core.models import SongStorable
@@ -30,7 +36,7 @@ if TYPE_CHECKING:
 _logger = logging.getLogger(__name__)
 WHISPER_DATA_DIR = Path(__file__).resolve().parents[2] / 'data' / 'whisper'
 WHISPER_PIPELINE_VERSION = 5
-_install_lock = threading.Lock()
+_install_lock = installLock
 
 
 @dataclass(frozen=True)
@@ -67,52 +73,34 @@ class WhisperHardware:
 
 @lru_cache(maxsize=1)
 def getWhisperHardware() -> WhisperHardware:
-    ram_gb = psutil.virtual_memory().total / 1024**3
-    cores = os.cpu_count() or 1
-    description = f'{ram_gb:.1f} GB RAM · {cores} CPU threads'
-    executable = shutil.which('nvidia-smi')
-    if executable:
-        try:
-            result = subprocess.run(
-                [
-                    executable,
-                    '--query-gpu=name,memory.total,driver_version',
-                    '--format=csv,noheader,nounits',
-                ],
-                capture_output=True,
-                text=True,
-                timeout=3,
-                creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0,
-                check=True,
-            )
-            for line in result.stdout.splitlines()[:1]:
-                name, memory, driver = [part.strip() for part in line.rsplit(',', 2)]
-                vram = int(memory)
-                description += f' · {name} ({vram / 1024:.1f} GB VRAM)'
-                if int(driver.split('.')[0]) >= 572 and vram >= 2048:
-                    recommended = (
-                        'large-v3'
-                        if vram >= 12288
-                        else 'turbo'
-                        if vram >= 6144
-                        else 'small'
-                        if vram >= 3072
-                        else 'base'
-                    )
-                    return WhisperHardware(
-                        'onnxruntime-gpu',
-                        'ONNX Runtime CUDA 12 · CTranslate2 FP16',
-                        'cuda',
-                        recommended,
-                        description,
-                    )
-        except (OSError, ValueError, subprocess.SubprocessError):
-            _logger.debug('NVIDIA runtime detection failed', exc_info=True)
+    hardware = getOnnxRuntimeHardware()
+    description = hardware.description
+    if hardware.device == 'cuda':
+        runtime_label = f'{hardware.runtime_label} · CTranslate2 FP16'
+        vram = hardware.vram_mb
+        recommended = (
+            'large-v3'
+            if vram >= 12288
+            else 'turbo'
+            if vram >= 6144
+            else 'small'
+            if vram >= 3072
+            else 'base'
+        )
+    else:
+        runtime_label = f'{hardware.runtime_label} · CTranslate2 INT8'
+        recommended = (
+            'small'
+            if hardware.ram_gb >= 15 and hardware.cores >= 8
+            else 'base'
+            if hardware.ram_gb >= 7
+            else 'tiny'
+        )
     return WhisperHardware(
-        'onnxruntime',
-        'ONNX Runtime CPU · CTranslate2 INT8',
-        'cpu',
-        'small' if ram_gb >= 15 and cores >= 8 else 'base' if ram_gb >= 7 else 'tiny',
+        hardware.runtime_package,
+        runtime_label,
+        hardware.device,
+        recommended,
         description,
     )
 
@@ -165,8 +153,9 @@ def _runtimeReady() -> bool:
             and manifest['device'] == getWhisperHardware().device
             and all(
                 (directory / name / '__init__.py').is_file()
-                for name in ('faster_whisper', 'ctranslate2', 'onnxruntime', 'av')
+                for name in ('faster_whisper', 'ctranslate2', 'av')
             )
+            and isOnnxRuntimeReady()
         )
     except (OSError, ValueError, KeyError, TypeError):
         return False
@@ -221,8 +210,12 @@ def _runWorker(
         'TRANSFORMERS_OFFLINE': '1',
         'HF_HUB_DISABLE_TELEMETRY': '1',
         'DO_NOT_TRACK': '1',
+        'SOUTHSIDE_ONNX_RUNTIME': str(onnxRuntimePath()),
     })
     worker = Path(__file__).with_name('whisper_worker.py')
+    creationflags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+    if os.name == 'nt':
+        creationflags |= getattr(subprocess, 'BELOW_NORMAL_PRIORITY_CLASS', 0)
     with subprocess.Popen(
         [sys.executable, '-I', str(worker), *arguments],
         stdout=subprocess.PIPE,
@@ -230,7 +223,7 @@ def _runWorker(
         encoding='utf-8',
         errors='replace',
         env=environment,
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0,
+        creationflags=creationflags,
     ) as process:
         if process.stdout is None:
             raise RuntimeError('Whisper worker output is unavailable')
@@ -296,9 +289,9 @@ def installWhisper(model_name: str, progress: Callable[[str, float], None]) -> N
     hardware = getWhisperHardware()
     with _install_lock:
         WHISPER_DATA_DIR.mkdir(parents=True, exist_ok=True)
-        needed = (
-            model.size_mb + (4500 if hardware.device == 'cuda' else 700)
-        ) * 1024**2
+        needed = model.size_mb * 1024**2
+        if not _runtimeReady():
+            needed += (4500 if hardware.device == 'cuda' else 700) * 1024**2
         if (
             not isWhisperReady(model.name)
             and shutil.disk_usage(WHISPER_DATA_DIR).free < needed
@@ -306,8 +299,12 @@ def installWhisper(model_name: str, progress: Callable[[str, float], None]) -> N
             raise OSError(
                 f'Whisper needs at least {needed / 1024**3:.1f} GB free space'
             )
+        if not isOnnxRuntimeReady():
+            installOnnxRuntime(
+                lambda message, fraction: progress(message, fraction * 0.25)
+            )
         if not _runtimeReady():
-            progress('Downloading runtime installer', 0.0)
+            progress('Downloading runtime installer', 0.25)
             runtime = _runtimePath()
             runtime.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(
@@ -327,22 +324,16 @@ def installWhisper(model_name: str, progress: Callable[[str, float], None]) -> N
                 pip_path = directory / wheel['filename']
                 _downloadFile(wheel['url'], pip_path, sha256=wheel['digests']['sha256'])
                 packages = directory / 'packages'
-                runtime_requirement = (
-                    'onnxruntime-gpu[cuda,cudnn]>=1.24,<1.27'
-                    if hardware.device == 'cuda'
-                    else 'onnxruntime>=1.24,<2'
-                )
                 dependencies = [
                     'ctranslate2>=4.6,<5',
                     'huggingface-hub>=0.21',
                     'tokenizers>=0.13,<1',
                     'av>=11,<19',
                     'tqdm',
-                    runtime_requirement,
                 ]
                 for requirements, fraction, no_deps in (
-                    (dependencies, 0.08, False),
-                    (['faster-whisper==1.2.1'], 0.3, True),
+                    (dependencies, 0.3, False),
+                    (['faster-whisper==1.2.1'], 0.4, True),
                 ):
                     progress(
                         'Installing ONNX Runtime and Whisper dependencies', fraction
@@ -379,7 +370,7 @@ def installWhisper(model_name: str, progress: Callable[[str, float], None]) -> N
                     )
                     if completed.returncode:
                         raise RuntimeError(completed.stdout[-6000:].strip())
-                progress('Checking local runtime', 0.4)
+                progress('Checking local runtime', 0.43)
                 _runWorker(['--probe', str(packages), hardware.device])
                 (packages / '.ready.json').write_text(
                     json.dumps({

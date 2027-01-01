@@ -41,6 +41,13 @@ def main() -> int:
                 raise FileNotFoundError(tokenizer_path)
         cpu_threads = max(1, min(8, (os.cpu_count() or 2) // 2))
         sys.path.insert(0, runtime_path)
+        shared_runtime = os.environ.get('SOUTHSIDE_ONNX_RUNTIME')
+        dll_roots = [runtime_path]
+        if shared_runtime and os.path.isdir(shared_runtime):
+            shared_runtime = os.path.abspath(shared_runtime)
+            if shared_runtime != runtime_path:
+                sys.path.insert(0, shared_runtime)
+            dll_roots = [shared_runtime]
         for name in (
             'HF_HUB_OFFLINE',
             'TRANSFORMERS_OFFLINE',
@@ -58,9 +65,12 @@ def main() -> int:
         output = sys.stdout
         with redirect_stdout(sys.stderr), ExitStack() as dll_directories:
             if device == 'cuda' and hasattr(os, 'add_dll_directory'):
-                for directory, _, _ in os.walk(os.path.join(runtime_path, 'nvidia')):
-                    if os.path.basename(directory) in ('bin', 'lib'):
-                        dll_directories.enter_context(os.add_dll_directory(directory))
+                for root in dll_roots:
+                    for directory, _, _ in os.walk(os.path.join(root, 'nvidia')):
+                        if os.path.basename(directory) in ('bin', 'lib'):
+                            dll_directories.enter_context(
+                                os.add_dll_directory(directory)
+                            )
 
             import onnxruntime
 
@@ -69,6 +79,10 @@ def main() -> int:
                 if preload_dlls is not None:
                     preload_dlls(directory='')
 
+            if shared_runtime and os.path.isdir(shared_runtime):
+                if shared_runtime != runtime_path:
+                    sys.path.remove(shared_runtime)
+                    sys.path.insert(1, shared_runtime)
             import ctranslate2
             from faster_whisper import WhisperModel
             from faster_whisper.audio import decode_audio

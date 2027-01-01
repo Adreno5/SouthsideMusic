@@ -1158,7 +1158,7 @@ def iterLyricUpdates(
 ) -> Iterator[LyricCandidate]:
     from core.config import cfg
 
-    if cfg.whisper_enabled:
+    if cfg.local_lyrics_enabled or cfg.whisper_enabled:
         return
     artists = tuple(artist.split(', ')) if isinstance(artist, str) else tuple(artist)
     tasks = _tasks(_Track(title, artists, duration_ms), netease_id)
@@ -1176,7 +1176,7 @@ def iterLyricUpdates(
         }
         pending = set(futures)
         while pending:
-            if cfg.whisper_enabled:
+            if cfg.local_lyrics_enabled or cfg.whisper_enabled:
                 return
             done, pending = wait(pending, return_when=FIRST_COMPLETED)
             for future in done:

@@ -71,4 +71,5 @@ node_modules/
 /promo-video/capture/out/tree_*.txt
 /.harness-results/
 /dsh-plugins/
+/outputs/
 /*.wav

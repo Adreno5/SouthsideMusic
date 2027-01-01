@@ -6,6 +6,7 @@ import os
 import sys
 import threading
 import time
+import zlib
 from collections import deque
 from collections.abc import Callable, Iterator
 from dataclasses import asdict, fields, is_dataclass
@@ -229,7 +230,6 @@ class PerformanceOverlay(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.ctx = ctx
         self._updateFonts()
-        self.item_colors: dict[str, QColor] = {}
         self._profile_history: deque[FrameProfile] = deque(maxlen=30)
         self._profile_sections: list[tuple[str, float, float]] = []
         self._profile_duration_ns = 0.0
@@ -715,37 +715,33 @@ class PerformanceOverlay(QWidget):
 
             self.ctx.addScheduledTask(_apply)
 
-        def _collect() -> None:
-            if not self.isVisible() and not self._memory_exporting:
-                self._memory_sampling = False
-                self._memory_images.clear()
-                return
+        def _collect() -> Iterator[None]:
             deadline = time.perf_counter_ns() + 3_000_000
-            while time.perf_counter_ns() < deadline:
-                try:
-                    name, size = next(measurements)
-                except StopIteration:
-                    estimated_total = sum(estimates.values())
-                    scale = (
-                        min(1.0, main_rss / estimated_total) if estimated_total else 1.0
-                    )
-                    values.update(
-                        (name, int(value * scale))
-                        for name, value in estimates.items()
-                        if value > 0
-                    )
-                    values['Main RSS / breakdown unavailable'] = main_rss - sum(
-                        int(value * scale) for value in estimates.values()
-                    )
-                    objects.update(
-                        address for address in seen if isinstance(address, int)
-                    )
-                    threading.Thread(target=_sample, daemon=True).start()
+            for name, size in measurements:
+                if not isValid(self):
+                    return
+                if not self.isVisible() and not self._memory_exporting:
+                    self._memory_sampling = False
+                    self._memory_images.clear()
                     return
                 estimates[name] = size
-            QTimer.singleShot(0, self, _collect)
+                if time.perf_counter_ns() >= deadline:
+                    yield
+                    deadline = time.perf_counter_ns() + 3_000_000
+            estimated_total = sum(estimates.values())
+            scale = min(1.0, main_rss / estimated_total) if estimated_total else 1.0
+            values.update(
+                (name, int(value * scale))
+                for name, value in estimates.items()
+                if value > 0
+            )
+            values['Main RSS / breakdown unavailable'] = main_rss - sum(
+                int(value * scale) for value in estimates.values()
+            )
+            objects.update(address for address in seen if isinstance(address, int))
+            threading.Thread(target=_sample, daemon=True).start()
 
-        QTimer.singleShot(0, self, _collect)
+        self.ctx.addScheduledSteps(_collect())
 
     def wheelEvent(self, event: QWheelEvent) -> None:
         self.offset_timer.target_value += event.angleDelta().y()
@@ -1473,11 +1469,7 @@ class PerformanceOverlay(QWidget):
         return [0, 0]
 
     def _itemColor(self, name: str) -> QColor:
-        if name not in self.item_colors:
-            self.item_colors[name] = QColor.fromHsvF(
-                len(self.item_colors) * 0.61803398875 % 1, 0.65, 0.95
-            )
-        return self.item_colors[name]
+        return QColor.fromHsvF(zlib.crc32(name.encode()) / 2**32, 0.65, 0.95)
 
     def _drawText(self, painter: QPainter, x: int, y: int, text: str) -> bool:
         bounds = painter.fontMetrics().boundingRect(text).translated(x, y)

@@ -16,6 +16,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
+from time import monotonic
 from typing import TYPE_CHECKING, Any
 
 import requests
@@ -239,7 +240,8 @@ def _runWorker(
 
         reader = threading.Thread(target=_readOutput, daemon=True)
         reader.start()
-        output: list[str] = []
+        output = ''
+        last_progress = monotonic()
 
         def _stopWorker() -> None:
             if process.poll() is None:
@@ -255,33 +257,42 @@ def _runWorker(
                 _stopWorker()
                 reader.join(timeout=1)
                 return None
+            if monotonic() - last_progress >= 120:
+                _stopWorker()
+                reader.join(timeout=1)
+                raise TimeoutError('Whisper made no progress for 120 seconds')
             try:
                 line = lines.get(timeout=0.2)
             except queue.Empty:
                 continue
             if line is None:
                 break
-            output.append(line)
+            output = (output + line[-6000:])[-6000:]
             if on_result is not None:
                 try:
                     record = json.loads(line)
                 except ValueError:
                     continue
-                if isinstance(record, dict) and isinstance(
-                    record.get('segments'), list
-                ):
+                if not isinstance(record, dict):
+                    continue
+                if 'progress' in record or isinstance(record.get('segments'), list):
+                    last_progress = monotonic()
+                if isinstance(record.get('segments'), list):
                     try:
                         on_result(record)
                     except Exception:
                         _stopWorker()
                         reader.join(timeout=1)
                         raise
-        process.wait()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            _stopWorker()
+            raise TimeoutError('Whisper worker did not exit') from None
         reader.join()
-        worker_output = ''.join(output)
         if process.returncode:
-            raise RuntimeError(worker_output[-6000:].strip() or 'Whisper worker failed')
-        return worker_output
+            raise RuntimeError(output.strip() or 'Whisper worker failed')
+        return output
 
 
 def installWhisper(model_name: str, progress: Callable[[str, float], None]) -> None:
@@ -703,19 +714,23 @@ def transcribeWhisper(
         return None
     cached = _readLyricCache(song, model_name, complete_only=True)
     if cached is not None:
+        if on_update is not None:
+            on_update(cached)
         return cached
     if not isWhisperReady(model_name):
         raise RuntimeError('Install the Whisper runtime and selected model first')
     source = song.getMusicPath()
     directory = WHISPER_DATA_DIR / 'lyrics' / model_name
     directory.mkdir(parents=True, exist_ok=True)
+    last_lyrics: dict[str, str] | None = None
 
     def _onResult(result: dict[str, Any]) -> None:
+        nonlocal last_lyrics
         if cancelled():
             return
-        lyrics = writeWhisperLyrics(song, model_name, result, complete=False)
+        last_lyrics = writeWhisperLyrics(song, model_name, result, complete=False)
         if on_update is not None:
-            on_update(lyrics)
+            on_update(last_lyrics)
 
     with tempfile.TemporaryDirectory(prefix='.recognition-', dir=directory) as work:
         result_path = Path(work) / 'result.json'
@@ -733,4 +748,7 @@ def transcribeWhisper(
         if output is None or cancelled():
             return None
         result = json.loads(result_path.read_text(encoding='utf-8'))
-        return writeWhisperLyrics(song, model_name, result)
+        lyrics = writeWhisperLyrics(song, model_name, result)
+        if on_update is not None and lyrics != last_lyrics:
+            on_update(lyrics)
+        return lyrics

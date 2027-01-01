@@ -824,7 +824,8 @@ class PlayingController(QOpenGLWidget):
                 self.cur_magnitudes = np.zeros_like(
                     self.cur_magnitudes, dtype=np.float32
                 )
-            self._requestFFTDisplay(multiple_factor)
+            if playing or self._fft_active:
+                self._requestFFTDisplay(multiple_factor)
         elif not self._draw_fft:
             self._fft_active = False
             self.fft_display_magnitudes.fill(0)
@@ -1233,9 +1234,7 @@ class PlayingController(QOpenGLWidget):
 
         painter.setPen(Qt.PenStyle.NoPen)
         self.bg_color.setAlpha(255)
-        painter.setBrush(
-            flashWhite(self.bg_color, backgroundFlashAmount(self.ctx))
-        )
+        painter.setBrush(flashWhite(self.bg_color, backgroundFlashAmount(self.ctx)))
         painter.drawRoundedRect(self.rect(), 10, 10)
 
         isDark = theme.isDark()

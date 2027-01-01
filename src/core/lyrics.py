@@ -487,6 +487,9 @@ class LyricManager:
             del self.tracks[self.current_track + 1 :]
             self.tracks.append(LyricTrack(song, duration))
             self.current_track = len(self.tracks) - 1
+        if self.current_track > 1:
+            del self.tracks[: self.current_track - 1]
+            self.current_track = 1
         self._rebuild()
 
     def applyLyrics(

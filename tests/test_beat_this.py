@@ -149,9 +149,7 @@ class BeatThisTests(unittest.TestCase):
             beat_this.visualIntensityAt(result, 1.0 + shift - window)
             for window in (0.2, 0.15, 0.1, 0.05, 0.01)
         ]
-        increments = [
-            current - previous for previous, current in zip(rise, rise[1:])
-        ]
+        increments = [current - previous for previous, current in zip(rise, rise[1:])]
         self.assertTrue(all(value > 0.0 for value in increments))
         self.assertEqual(increments, sorted(increments))
         self.assertAlmostEqual(
@@ -182,9 +180,10 @@ class BeatThisTests(unittest.TestCase):
         rate = beat_this_worker.SAMPLE_RATE
         rng = np.random.default_rng(0)
         noise_audio = rng.standard_normal(rate).astype(np.float32) * 0.2
-        tone_audio = np.sin(2.0 * np.pi * 440.0 * np.arange(rate) / rate).astype(
-            np.float32
-        ) * 0.2
+        tone_audio = (
+            np.sin(2.0 * np.pi * 440.0 * np.arange(rate) / rate).astype(np.float32)
+            * 0.2
+        )
         silent = np.zeros(rate, dtype=np.float32)
         self.assertEqual(beat_this_worker._beatNoise(silent, 0.5, np), 0.0)
         loud_noise = beat_this_worker._beatNoise(noise_audio, 0.5, np)
@@ -216,9 +215,11 @@ class BeatThisTests(unittest.TestCase):
         cfg.beat_effect_bg_flash_enabled = True
         cfg.beat_effect_bg_flash_intensity = 0.5
         peak = 0.32 + 0.48 * 0.8
-        expected = (peak - beat_this.VISUAL_INTENSITY_BASELINE) / (
-            1.0 - beat_this.VISUAL_INTENSITY_BASELINE
-        ) * 0.5
+        expected = (
+            (peak - beat_this.VISUAL_INTENSITY_BASELINE)
+            / (1.0 - beat_this.VISUAL_INTENSITY_BASELINE)
+            * 0.5
+        )
         self.assertAlmostEqual(
             beat_effects.backgroundFlashAmount(ctx), expected, places=6
         )
@@ -232,7 +233,10 @@ class BeatThisTests(unittest.TestCase):
             (flashed.red(), flashed.green(), flashed.blue()),
             (128, 178, 228),
         )
-        self.assertEqual(beat_effects.flashWhite(QColor(0, 100, 200), 0.0).getRgb(), QColor(0, 100, 200).getRgb())
+        self.assertEqual(
+            beat_effects.flashWhite(QColor(0, 100, 200), 0.0).getRgb(),
+            QColor(0, 100, 200).getRgb(),
+        )
 
     def test_worker_peaks_and_downbeat_snapping(self) -> None:
         beat_logits = np.full(100, -1.0, dtype=np.float32)

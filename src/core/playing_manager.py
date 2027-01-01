@@ -150,7 +150,7 @@ class PlayingManager(QObject):
         self._whisper_executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix='southside-whisper'
         )
-        self._whisper_jobs: dict[tuple[str, str], Future[dict[str, str] | None]] = {}
+        self._whisper_jobs: dict[tuple[str, int], Future[dict[str, str] | None]] = {}
         self._whisper_generation = 0
         self._whisper_next_song: SongStorable | None = None
         self._beat_executor = ThreadPoolExecutor(
@@ -3292,7 +3292,7 @@ class PlayingManager(QObject):
             song.getMusicPath()
         except (FileNotFoundError, PermissionError):
             return
-        key = (model_name, str(song.id))
+        key = (model_name, id(song))
         if key in self._whisper_jobs:
             return
         generation = self._whisper_generation
@@ -3328,7 +3328,8 @@ class PlayingManager(QObject):
             cancelled: Callable[[], bool],
             on_update: Callable[[dict[str, str]], None],
         ) -> dict[str, str] | None:
-            while self._beat_jobs:
+            deadline = timeLib.monotonic() + 5
+            while self._beat_jobs and timeLib.monotonic() < deadline:
                 if cancelled():
                     return None
                 timeLib.sleep(0.05)
@@ -3381,7 +3382,7 @@ class PlayingManager(QObject):
         generation: int,
         future: Future[dict[str, str] | None],
     ) -> None:
-        key = (model_name, str(song.id))
+        key = (model_name, id(song))
         if self._whisper_jobs.get(key) is future:
             self._whisper_jobs.pop(key)
         if (

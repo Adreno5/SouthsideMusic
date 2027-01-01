@@ -1019,9 +1019,7 @@ class PlayingPage(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(
-            flashWhite(self.bg_color, backgroundFlashAmount(self.ctx))
-        )
+        painter.setBrush(flashWhite(self.bg_color, backgroundFlashAmount(self.ctx)))
         r = self.rect()
         painter.drawRoundedRect(r, 10, 10)
         painter.drawRect(QRect(r.x() + 10, r.y(), r.width() - 10, r.height()))

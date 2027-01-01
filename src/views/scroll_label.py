@@ -19,9 +19,7 @@ from qfluentwidgets import SubtitleLabel, TitleLabel
 class _ScrollingTextMixin:
     def _initScrolling(self) -> None:
         QLabel.setWordWrap(self, False)
-        self.setSizePolicy(
-            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
-        )
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         self._scroll_offset = 0.0
         self._scroll_direction = -1
@@ -79,8 +77,7 @@ class _ScrollingTextMixin:
         elapsed = min(max(now - self._scroll_last_tick, 0.0), 0.1)
         self._scroll_last_tick = now
         offset = (
-            self._scroll_offset
-            + self._scroll_speed * self._scroll_direction * elapsed
+            self._scroll_offset + self._scroll_speed * self._scroll_direction * elapsed
         )
         if offset <= -self._scroll_overflow:
             self._scroll_offset = -self._scroll_overflow
@@ -103,9 +100,7 @@ class _ScrollingTextMixin:
             painter.setFont(self.font())
             rect = self.contentsRect()
             metrics = QFontMetricsF(self.font())
-            baseline = (
-                rect.center().y() + (metrics.ascent() - metrics.descent()) / 2.0
-            )
+            baseline = rect.center().y() + (metrics.ascent() - metrics.descent()) / 2.0
             x = rect.left() + self._scroll_padding + self._scroll_offset
             painter.setClipRect(rect)
             painter.drawText(QPointF(x, baseline), self.text())

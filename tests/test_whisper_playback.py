@@ -67,6 +67,17 @@ class WhisperPlaybackTests(unittest.TestCase):
         self.manager._queueWhisperLyrics(self.song)
         self.executor.submit.assert_called_once()
 
+    def test_reopening_song_while_old_request_cancels_starts_recognition(self) -> None:
+        self.manager._queueWhisperLyrics(self.song)
+        cancelled = self.executor.submit.call_args.args[3]
+        reopened = self._song('1')
+        self.manager.current_song = reopened
+        self.assertTrue(cancelled())
+        self.manager._queueWhisperLyrics(reopened)
+        self.assertEqual(self.executor.submit.call_count, 2)
+        self.assertIs(self.executor.submit.call_args.args[1], reopened)
+        self.assertFalse(self.executor.submit.call_args.args[3]())
+
     def test_streamed_lyrics_are_scheduled_as_soon_as_a_segment_arrives(self) -> None:
         self.manager._queueWhisperLyrics(self.song)
         on_update = self.executor.submit.call_args.args[4]
@@ -150,6 +161,20 @@ class WhisperPlaybackTests(unittest.TestCase):
             self.assertFalse(thread.is_alive())
             transcribe.assert_called_once()
             self.assertEqual(transcribe.call_args.args[:2], (self.song, 'tiny'))
+
+    def test_stalled_beat_analysis_does_not_block_whisper(self) -> None:
+        self.manager._beat_jobs[('final0', str(self.song.id))] = Future()
+        self.manager._queueWhisperLyrics(self.song)
+        runner, *args = self.executor.submit.call_args.args
+        with (
+            patch('core.playing_manager.timeLib') as clock,
+            patch(
+                'core.playing_manager.transcribeWhisper', return_value={'lyric': 'x'}
+            ),
+        ):
+            clock.monotonic.side_effect = [0.0, 0.1, 30.0]
+            clock.sleep.side_effect = [None, AssertionError('Still waiting for beats')]
+            self.assertEqual(runner(*args), {'lyric': 'x'})
 
     def test_revised_and_retracted_yrc_updates_the_playing_lyrics(self) -> None:
         lyrics_manager = LyricManager()

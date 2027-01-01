@@ -283,6 +283,13 @@ class WhisperLyricsTests(unittest.TestCase):
             self.assertEqual(self.song.getLyrics()['lyric'], '')
             network_path.assert_not_called()
 
+    def test_whisper_playback_reads_its_cache_with_both_flags_enabled(self) -> None:
+        cfg.whisper_enabled = True
+        with patch.object(cfg, 'local_lyrics_enabled', True):
+            whisper.writeWhisperLyrics(self.song, 'tiny', self.result)
+            self.assertTrue(whisper.hasWhisperLyrics(self.song, 'tiny'))
+            self.assertIn('Hello', self.song.getLyrics()['lyric'])
+
     def test_recognized_lyrics_are_not_reused_as_stored_lyrics(self) -> None:
         lyrics = whisper.whisperResultToLyrics(self.result)
         whisper.writeWhisperLyrics(self.song, 'tiny', self.result)
@@ -372,6 +379,47 @@ class WhisperLyricsTests(unittest.TestCase):
         whisper.writeWhisperLyrics(self.song, 'tiny', self.result)
         self.song.content_cache_hash = 'replacement-audio'
         self.assertFalse(whisper.hasWhisperLyrics(self.song, 'tiny'))
+
+    def test_worker_does_not_keep_every_cumulative_result(self) -> None:
+        process = MagicMock()
+        process.stdout = StringIO('{"segments": []}\n' * 2000)
+        process.returncode = 0
+        process.__enter__.return_value = process
+        with patch.object(whisper.subprocess, 'Popen', return_value=process):
+            output = whisper._runWorker([], on_result=lambda result: None)
+        self.assertLessEqual(len(output), 6000)
+
+    def test_silent_worker_is_terminated(self) -> None:
+        process = MagicMock()
+        process.poll.return_value = None
+        process.__enter__.return_value = process
+        process.returncode = 0
+        with (
+            patch.object(whisper.subprocess, 'Popen', return_value=process),
+            patch.object(whisper, 'monotonic', side_effect=[0.0, 180.0], create=True),
+            patch.object(whisper.queue, 'Queue') as lines,
+        ):
+            lines.return_value.get.side_effect = [whisper.queue.Empty, None]
+            with self.assertRaises(TimeoutError):
+                whisper._runWorker([], on_result=lambda result: None)
+        process.terminate.assert_called_once()
+
+    def test_final_only_result_reaches_player(self) -> None:
+        updates: list[dict[str, str]] = []
+
+        def finish(arguments: list[str], *args: object) -> str:
+            Path(arguments[-1]).write_text(json.dumps(self.result), encoding='utf-8')
+            return ''
+
+        with (
+            patch.object(whisper, 'isWhisperReady', return_value=True),
+            patch.object(SongStorable, 'getMusicPath', return_value='local.wav'),
+            patch.object(whisper, '_runWorker', side_effect=finish),
+        ):
+            result = whisper.transcribeWhisper(
+                self.song, 'tiny', lambda: False, updates.append
+            )
+        self.assertEqual(updates, [result])
 
     def test_cancelled_recognition_never_starts_a_worker(self) -> None:
         with patch.object(whisper, '_runWorker') as worker:

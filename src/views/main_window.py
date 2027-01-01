@@ -903,8 +903,6 @@ class MainWindow(FluentWindowBase):
                 ),
                 0.4,
             )
-        painter.setBrush(
-            flashWhite(self._paint_brush, backgroundFlashAmount(self.ctx))
-        )
+        painter.setBrush(flashWhite(self._paint_brush, backgroundFlashAmount(self.ctx)))
         painter.drawRect(self.rect())
         painter.end()

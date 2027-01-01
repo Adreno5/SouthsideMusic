@@ -2181,9 +2181,7 @@ class SettingPage(QWidget):
             self._onBeatEffectChanged,
             advanced=True,
         )
-        self.beat_bg_flash_intensity_card.setEnabled(
-            cfg.beat_effect_bg_flash_enabled
-        )
+        self.beat_bg_flash_intensity_card.setEnabled(cfg.beat_effect_bg_flash_enabled)
         self.beat_bg_flash_box.toggled.connect(self._onBeatBgFlashToggled)
 
     def _onBeatBgFlashToggled(self, enabled: bool) -> None:

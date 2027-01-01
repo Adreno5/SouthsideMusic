@@ -199,7 +199,7 @@ def checkStaleSpectrum(player: AudioPlayer, app: QApplication) -> None:
     )
     old_generation = player._analysis_generation
     pending = threading.Thread(
-        target=lambda: player._spectrumReady.emit(
+        target=lambda: player._queueSpectrum(
             old_generation, np.ones(5), np.ones(5), np.ones(5)
         )
     )
@@ -210,12 +210,12 @@ def checkStaleSpectrum(player: AudioPlayer, app: QApplication) -> None:
     player.loadPrepared(PreparedAudioBuffer(source, 48000, 2))
     app.processEvents()
     assert not frames
-    player._publishSpectrum(
+    player._queueSpectrum(
         player._analysis_generation, np.ones(5), np.ones(5), np.ones(5)
     )
     assert len(frames) == 1
     player.fft_enabled = False
-    player._publishSpectrum(
+    player._queueSpectrum(
         player._analysis_generation, np.ones(5), np.ones(5), np.ones(5)
     )
     assert len(frames) == 1
@@ -272,6 +272,19 @@ def checkAnalysisWorker(app: QApplication) -> None:
                 ))
                 waitUntil(lambda: bool(spectra), app)
             errors.assert_not_called()
+        spectra.clear()
+        samples = np.ones(4096, np.float32)
+        for sequence in range(7, 71):
+            player.fft_queue.put(
+                (player._analysis_generation, sequence, 44100, 0.0, samples, samples),
+                timeout=2,
+            )
+        player.fft_queue.put(None, timeout=2)
+        player.fft_thread.join(2)
+        assert not player.fft_thread.is_alive()
+        app.processEvents()
+        assert len(spectra) == 1, len(spectra)
+        assert spectra[0][0] > 0
     finally:
         player.shutdown()
         app.processEvents()

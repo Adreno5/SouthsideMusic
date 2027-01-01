@@ -138,7 +138,7 @@ class AudioPlayer(QObject):
     fftDataReady = Signal(np.ndarray, np.ndarray)  # (freqs, magnitudes)
     equalizerFFTDataReady = Signal(np.ndarray, np.ndarray, np.ndarray)
     analysisReset = Signal()
-    _spectrumReady = Signal(int, object, object, object)
+    _spectrumReady = Signal()
     _equalizerKernelReady = Signal(int, int, object)
 
     def __init__(
@@ -182,6 +182,10 @@ class AudioPlayer(QObject):
         self.fft_size = int(cfg.fft_size)
         self._analysis_generation = 0
         self._analysis_sequence = 0
+        self._spectrum_lock = threading.Lock()
+        self._pending_spectrum: (
+            tuple[int, np.ndarray, np.ndarray, np.ndarray] | None
+        ) = None
         self._spectrumReady.connect(self._publishSpectrum)
 
         self.play_speed = cfg.play_speed
@@ -1569,14 +1573,32 @@ class AudioPlayer(QObject):
             self.fft_queue.not_full.notify_all()
         self.analysisReset.emit()
 
-    @Slot(int, object, object, object)
-    def _publishSpectrum(
+    def _queueSpectrum(
         self,
         generation: int,
         frequencies: np.ndarray,
         magnitudes: np.ndarray,
         original_magnitudes: np.ndarray,
     ) -> None:
+        with self._spectrum_lock:
+            notify = self._pending_spectrum is None
+            self._pending_spectrum = (
+                generation,
+                frequencies,
+                magnitudes,
+                original_magnitudes,
+            )
+        if notify:
+            self._spectrumReady.emit()
+
+    @Slot()
+    def _publishSpectrum(self) -> None:
+        with self._spectrum_lock:
+            pending = self._pending_spectrum
+            self._pending_spectrum = None
+        if pending is None:
+            return
+        generation, frequencies, magnitudes, original_magnitudes = pending
         if generation == self._analysis_generation and self.fft_enabled:
             self.fftDataReady.emit(frequencies, magnitudes)
             self.equalizerFFTDataReady.emit(
@@ -1633,7 +1655,7 @@ class AudioPlayer(QObject):
                 continue
             if not self.fft_thread_running:
                 break
-            self._spectrumReady.emit(generation, fft_freqs, fft_vals, original_vals)
+            self._queueSpectrum(generation, fft_freqs, fft_vals, original_vals)
 
     def stop_fft_thread(self, timeout: float = 0.5) -> None:
         self.fft_thread_running = False

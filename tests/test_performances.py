@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import ctypes
+import gc
 import json
 import os
 import sys
 import tempfile
 import time
 import unittest
+import weakref
 from dataclasses import dataclass
 from pathlib import Path
 from queue import Queue
@@ -426,6 +428,26 @@ class PerformanceOverlayTests(unittest.TestCase):
         self.assertEqual(self.overlay._memory_details, details)
         self.assertFalse(self.overlay._memory_sampling)
 
+    def testFinishedSamplesReleaseObjectAddressesWithoutCyclicGc(self) -> None:
+        samples: list[weakref.ReferenceType[set[int]]] = []
+
+        def sample(
+            pid: int, ranges: list[tuple[int, int, str]], addresses: set[int]
+        ) -> tuple[dict[str, int], dict[str, str]]:
+            samples.append(weakref.ref(addresses))
+            return {'test': 4096}, {}
+
+        self.overlay.memory_timer.stop()
+        if gc.isenabled():
+            gc.disable()
+            self.addCleanup(gc.enable)
+        with patch('views.performances._residentMemory', sample):
+            for _ in range(4):
+                self.overlay.updateMemory()
+                self._waitMemory()
+        self.assertEqual(len(samples), 4)
+        self.assertFalse(any(ref() is not None for ref in samples[:-1]))
+
     @unittest.skipUnless(os.name == 'nt', 'Windows resident memory APIs')
     def testRealResidentSamplingRunsInBackground(self) -> None:
         self.overlay.memory_timer.stop()
@@ -491,6 +513,17 @@ class PerformanceOverlayTests(unittest.TestCase):
             painter.end()
         self.assertNotEqual(image.pixelColor(220, 80).alpha(), 0)
         self.assertNotEqual(image.pixelColor(670, 80).alpha(), 0)
+
+    def testMemoryColorsDoNotRetainPastAllocations(self) -> None:
+        name = 'Native allocation / 0x1000'
+        color = self.overlay._itemColor(name)
+        rgb = color.rgb()
+        previous = weakref.ref(color)
+        del color
+        for address in range(2048):
+            self.overlay._itemColor(f'Native allocation / {address:#x}')
+        self.assertIsNone(previous())
+        self.assertEqual(self.overlay._itemColor(name).rgb(), rgb)
 
     def testMemoryWalkYieldsPartialResults(self) -> None:
         buffers = [bytearray(1024) for _ in range(100)]

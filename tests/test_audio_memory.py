@@ -38,6 +38,7 @@ from core.config import cfg
 from core.crossfade import getCrossfade
 from core.free_threaded_worker import FreeThreadedJsonSender
 from core.loudness import Meter, getAdjustedGainFactor
+from core.lyrics import LyricManager
 from core.models import SongStorable
 from core.pcm_buffer import PcmBuffer
 from core.pcm_timeline import PcmTimeline
@@ -45,6 +46,32 @@ from core.playing_manager import PlayingManager
 
 
 class AudioMemoryTests(unittest.TestCase):
+    def testLyricHandoffKeepsOnlyAdjacentSongs(self) -> None:
+        manager = LyricManager()
+        songs = [
+            SimpleNamespace(id=i, name=f'Song {i}', artists=[]) for i in range(100)
+        ]
+        for index, song in enumerate(songs[:-1]):
+            manager.startSong(song, 10, True)
+            manager.setPreview(
+                songs[index + 1],
+                10,
+                {
+                    'lyric': '',
+                    'yrc_lyric': f'[1000,500](1000,500,0)Line {index + 1}',
+                    'translated_lyric': '',
+                },
+            )
+        self.assertEqual(len(manager.tracks), 3)
+        self.assertEqual([track.song.id for track in manager.tracks], [97, 98, 99])
+        manager.startSong(songs[98], 10, True, restart=True)
+        position = manager.timelinePosition(1.25)
+        line = manager.parsed[manager.getCurrentIndex(position)]
+        self.assertEqual(line.content, 'Line 98')
+        self.assertEqual(line.song_time, 1)
+        self.assertEqual(line.chars[0].start, 11)
+        self.assertEqual(manager.tracks[line.track_index].song.id, 98)
+
     def _audio(self, rate: int, width: int, channels: int = 2) -> FileAudioSegment:
         rng = np.random.default_rng(123)
         samples = rng.integers(

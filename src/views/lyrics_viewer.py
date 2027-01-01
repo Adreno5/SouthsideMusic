@@ -26,7 +26,7 @@ from core.app_context import AppContext
 from core.beat_effects import backgroundFlashAmount, flashWhite
 from core.color import mixColor
 from core.downloader import asyncTask
-from core.lyrics import LyricInfo, YRCLyricInfo
+from core.lyrics import LyricInfo, LyricTrack, YRCLyricInfo
 from core.qt_utils import toQtInt
 from core.smooth import EaseOutTimer, SScrollTimer
 from services.events import Events, event_bus
@@ -116,6 +116,8 @@ class LyricsViewer(QOpenGLWidget):
         self._view_current_index = -1
         self._view_use_yrc = False
         self._view_y_offsets: list[float] = []
+        self._handoff_track: LyricTrack | None = None
+        self._handoff_y = 0.0
         self._view_top_offset = 0.0
         self._view_total_height = 0.0
         self._shown_lines: list[int] = []
@@ -255,6 +257,20 @@ class LyricsViewer(QOpenGLWidget):
             1.0 if self.ctx.config.show_translation else 0.0
         )
         y_offsets, total_height = self._lineOffsets(lines, use_yrc)
+        if self._usesHandoff():
+            manager = self.ctx.lyrics_manager
+            if self._handoff_y and manager.tracks[0] is self._handoff_track:
+                self.draw_offset += self._handoff_y
+                self.target_draw_offset += self._handoff_y
+                self.last_target_draw_offset += self._handoff_y
+                self.scroller.setValue(
+                    round(self.scroller.getValue() + self._handoff_y)
+                )
+            self._handoff_track = manager.tracks[manager.current_track]
+            self._handoff_y = y_offsets[self._handoff_track.start_index]
+        else:
+            self._handoff_track = None
+            self._handoff_y = 0.0
         if not self.selecting:
             self.target_draw_offset = (
                 -y_offsets[current_index] if 0 <= current_index < len(y_offsets) else 0

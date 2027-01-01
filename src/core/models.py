@@ -517,14 +517,14 @@ class SongStorable:
     def getLyrics(self) -> dict[str, str]:
         from core.config import cfg
 
-        if cfg.local_lyrics_enabled:
-            from core.lyrics_recognition import readRecognitionLyrics
-
-            return readRecognitionLyrics(self)
         if cfg.whisper_enabled:
             from core.whisper_lyrics import readWhisperLyrics
 
             return readWhisperLyrics(self)
+        if cfg.local_lyrics_enabled:
+            from core.lyrics_recognition import readRecognitionLyrics
+
+            return readRecognitionLyrics(self)
         return self.getStoredLyrics()
 
     @property

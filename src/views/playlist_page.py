@@ -210,8 +210,6 @@ class PlaylistPage(QWidget):
     def paintEvent(self, event: QPaintEvent) -> None:
         painter = QPainter(self)
         painter.setPen(QPen(WHITE if theme.isDark() else QColor(0, 0, 0, 100), 1))
-        painter.setBrush(
-            flashWhite(self.bg_color, backgroundFlashAmount(self.ctx))
-        )
+        painter.setBrush(flashWhite(self.bg_color, backgroundFlashAmount(self.ctx)))
         painter.drawRoundedRect(self.rect(), 10, 10)
         painter.end()

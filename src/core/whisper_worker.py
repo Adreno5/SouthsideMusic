@@ -173,6 +173,12 @@ def main() -> int:
                         file=output,
                         flush=True,
                     )
+                elif window_end < len(audio):
+                    print(
+                        json.dumps({'progress': window_end / len(audio)}),
+                        file=output,
+                        flush=True,
+                    )
                 if window_end == len(audio):
                     break
                 if window_end - window_start >= 30 * 16000:

@@ -56,12 +56,15 @@ class CrashHandlerTest(unittest.TestCase):
         monitor: psutil.Process | None = None
         while time.monotonic() < deadline:
             sessions = list((root / 'data' / 'crashes').glob('*'))
-            if sessions and (sessions[0] / 'monitor.ready').exists():
+            if sessions:
+                try:
+                    pid = int((sessions[0] / 'monitor.ready').read_text())
+                except (FileNotFoundError, PermissionError):
+                    time.sleep(0.02)
+                    continue
                 session = sessions[0]
                 try:
-                    monitor = psutil.Process(
-                        int((session / 'monitor.ready').read_text())
-                    )
+                    monitor = psutil.Process(pid)
                 except psutil.NoSuchProcess:
                     break
                 self.addCleanup(self._stopProcess, monitor.pid)

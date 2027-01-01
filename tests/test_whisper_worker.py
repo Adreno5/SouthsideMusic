@@ -598,6 +598,7 @@ class WhisperWorkerTests(unittest.TestCase):
         calls = self.model.transcribe.call_args_list
         self.assertEqual([call.args[0][0] for call in calls], [0] * 4 + [288000] * 2)
         final = json.loads(stdout.splitlines()[-1])['segments']
+        self.assertEqual(json.loads(stdout.splitlines()[0]), {'progress': 12 / 42})
         self.assertEqual(final[0]['start'], 31.0)
         self.assertEqual(final[0]['end'], 42.0)
 

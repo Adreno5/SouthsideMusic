@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from math import gcd, isfinite
+from weakref import proxy
 
 import numpy as np
 
@@ -139,7 +140,11 @@ class AudioProcessor:
         self.sample_rate = 0
         self.channels = 1
         self.settings = AudioProcessingSettings(1.0, 0.0, False, True, 0, False, 0.0)
-        self._wsola = WsolaStretcher(self._readSamples, self._sampleCount)
+        source = proxy(self)
+        self._wsola = WsolaStretcher(
+            lambda start, stop: source._readSamples(start, stop),
+            lambda: source._sampleCount(),
+        )
         self._stereo_tail: np.ndarray | None = None
         self._reverb_tail: np.ndarray | None = None
 

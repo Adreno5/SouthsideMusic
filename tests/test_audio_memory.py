@@ -267,6 +267,14 @@ class AudioMemoryTests(unittest.TestCase):
             np.testing.assert_array_equal(actual, expected)
             start += frames
 
+    def testProcessorReleasesTimelineWhenPlaybackWorkerEnds(self) -> None:
+        processor = AudioProcessor()
+        processor.timeline = PcmTimeline(2)
+        processor.timeline.append(np.ones((4096, 2), dtype=np.float32))
+        samples = weakref.ref(processor.timeline.blocks[0].samples)
+        del processor
+        self.assertIsNone(samples())
+
     def testTimelineSharesFilesAndRestoresOriginalTail(self) -> None:
         source = PcmBuffer.fromSamples(np.full((200000, 2), 0.5, np.float32))
         next_source = PcmBuffer.fromSamples(np.full((150000, 2), 0.2, np.float32))

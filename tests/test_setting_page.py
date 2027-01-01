@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 
+import numpy as np
 from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QPointF, Qt
 from PySide6.QtGui import QImage, QWheelEvent
 from PySide6.QtTest import QTest
@@ -827,6 +828,50 @@ class SettingPageTests(unittest.TestCase):
         self.assertTrue(self.page.eq_edit.isVisible())
         self.assertTrue(self.page.eq_reset_btn.isVisible())
         self.assertFalse(self._card('setting_page.enable_reverb').isVisible())
+
+    def test_collapsed_equalizer_ignores_spectrum_data(self) -> None:
+        editor = self.page.eq_edit
+        self.assertTrue(editor.visibleRegion().isEmpty())
+        frequencies = np.fft.rfftfreq(4096, 1 / 44100)
+        magnitudes = np.ones_like(frequencies)
+        editor.updateFFTData(frequencies, magnitudes, magnitudes)
+        self.assertEqual(editor._fft_magnitudes.size, 0)
+
+    def test_equalizer_repaints_without_threads_and_resets(self) -> None:
+        self.page.search_input.setText('均衡器')
+        editor = self.page.eq_edit
+        self.page.scroller.ensureWidgetVisible(editor)
+        self._app.processEvents()
+        self.assertFalse(editor.visibleRegion().isEmpty())
+        frequencies = np.fft.rfftfreq(4096, 1 / 44100)
+        magnitudes = np.ones_like(frequencies)
+        with patch.object(Thread, 'start', side_effect=AssertionError('new thread')):
+            editor.updateFFTData(frequencies, magnitudes, magnitudes * 0.5)
+            for _ in range(20):
+                editor._updateFFT()
+            self.assertGreater(editor._fft_levels[0].max(), editor._fft_levels[1].max())
+            editor._resetFFT()
+            editor._updateFFT()
+        self.assertEqual(editor._fft_magnitudes.size, 0)
+        self.assertFalse(editor._fft_levels.any())
+
+    def test_collapsing_equalizer_discards_previous_spectrum(self) -> None:
+        editor = self.page.eq_edit
+        frequencies = np.fft.rfftfreq(4096, 1 / 44100)
+        magnitudes = np.ones_like(frequencies)
+        self.page.search_input.setText('均衡器')
+        self.page.scroller.ensureWidgetVisible(editor)
+        self._app.processEvents()
+        editor.updateFFTData(frequencies, magnitudes, magnitudes)
+        editor._updateFFT()
+        self.assertTrue(editor._fft_levels.any())
+
+        self.page.search_input.clear()
+        self._app.processEvents()
+        self.assertTrue(editor.visibleRegion().isEmpty())
+        editor._updateFFT()
+        self.assertEqual(editor._fft_magnitudes.size, 0)
+        self.assertFalse(editor._fft_levels.any())
 
     def test_search_keeps_loudness_value_with_slider(self) -> None:
         self.page.search_input.setText(tr('setting_page.target_lufs'))

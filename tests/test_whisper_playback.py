@@ -132,14 +132,20 @@ class WhisperPlaybackTests(unittest.TestCase):
         self.manager._queueWhisperLyrics(self.next_song)
         self.executor.submit.assert_called_once()
 
-    def test_next_song_prefetch_skipped_while_beat_detection_ready(self) -> None:
+    def test_next_song_prefetch_runs_with_beat_detection_ready(self) -> None:
+        patch.object(cfg, 'beat_detection_enabled', True).start()
         self.beat_ready.return_value = True
         self.cached.side_effect = lambda song, model: song is self.song
         with patch.object(self.manager, 'getNextSong', return_value=self.next_song):
             self.manager.refreshLyricPreview()
-        self.executor.submit.assert_not_called()
         self.manager._queueWhisperLyrics(self.next_song)
-        self.executor.submit.assert_not_called()
+        self.executor.submit.assert_called_once()
+        runner, *args = self.executor.submit.call_args.args
+        with patch('core.playing_manager.transcribeWhisper') as transcribe:
+            runner(*args)
+        self.assertIs(transcribe.call_args.args[0], self.next_song)
+        self.manager._whisper_next_song = None
+        self.assertTrue(args[2]())
 
     def test_lyrics_recognition_waits_for_beat_analysis(self) -> None:
         self.manager._beat_jobs[('final0', str(self.song.id))] = MagicMock()

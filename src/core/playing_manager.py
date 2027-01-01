@@ -1668,6 +1668,7 @@ class PlayingManager(QObject):
                         f'{type(self.next_song_gain)=}'
                     )
                     if cfg.whisper_enabled:
+                        self._whisper_next_song = next_song
                         self._queueWhisperLyrics(next_song)
                     if current_audio is None:
                         if self._stream_analysis_tail is not None:
@@ -3272,12 +3273,6 @@ class PlayingManager(QObject):
 
     def _queueWhisperLyrics(self, song: SongStorable) -> None:
         if not cfg.whisper_enabled or self._workers_shutdown:
-            return
-        if (
-            song is not self.current_song
-            and cfg.beat_detection_enabled
-            and isBeatThisReady(getBeatThisModel().name)
-        ):
             return
         model_name = getWhisperModel().name
         if not isWhisperReady(model_name) or hasWhisperLyrics(song, model_name):

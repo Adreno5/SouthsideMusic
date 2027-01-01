@@ -13,7 +13,6 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import (
     QColor,
-    QFont,
     QLinearGradient,
     QMouseEvent,
     QPainter,
@@ -35,7 +34,7 @@ from PySide6.QtWidgets import (
 from qfluentwidgets import ListWidget, ScrollBar, SmoothScrollArea, TextEdit
 from qfluentwidgets.components.widgets.list_view import ListItemDelegate
 
-from core import config
+from core import config, theme
 from core.icons import CachedFluentIcon
 from core.models import AnimatingObject
 from core.smooth import EaseOutTimer, SScrollTimer
@@ -283,8 +282,6 @@ class LimitOverlay(QWidget):
         super().__init__(parent)
         self.par = parent
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        self.db_ft = QFont()
-        self.db_ft.setPointSize(10)
         self.show()
 
     def paintEvent(self, event: QPaintEvent) -> None:
@@ -361,7 +358,7 @@ class LimitOverlay(QWidget):
         offset_left = force_right
         offset_right = self.width()
 
-        painter.setFont(self.db_ft)
+        painter.setFont(theme.uiFont(10))
         painter.setPen(QPen(QColor(160, 160, 160), 1))
         painter.drawLine(force_left, center, force_right, center)
         force_colors = (

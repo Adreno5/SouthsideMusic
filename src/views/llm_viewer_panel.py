@@ -147,9 +147,7 @@ class LLMViewerPanel(QFrame):
         self.info_widget.setLayout(info_layout)
         info_layout.setSpacing(6)
 
-        self.chars_viewer = NumberViewer(
-            self.ctx.harmony_font_family, self.ctx, 15, 0.17
-        )
+        self.chars_viewer = NumberViewer(self.ctx, 15, 0.17)
         info_layout.addWidget(self.chars_viewer)
         suffix_label = QLabel('')
         bindText(suffix_label, 'main_window.char_outputed_suffix')
@@ -164,9 +162,7 @@ class LLMViewerPanel(QFrame):
             )
         )
 
-        self.tools_viewer = NumberViewer(
-            self.ctx.harmony_font_family, self.ctx, 15, 0.17
-        )
+        self.tools_viewer = NumberViewer(self.ctx, 15, 0.17)
         info_layout.addWidget(self.tools_viewer)
         suffix_label = QLabel('')
         bindText(suffix_label, 'main_window.tool_calls_suffix')

@@ -14,7 +14,7 @@ from typing import override
 
 import numpy as np
 import psutil
-from PySide6.QtCore import QObject, QPoint, QPointF, QRect, QTimer
+from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, QTimer
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -228,11 +228,7 @@ class PerformanceOverlay(QWidget):
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.ctx = ctx
-        self.title_ft = QFont(ctx.harmony_font_family, 15, QFont.Weight.Bold)
-        self.content_ft = QFont(ctx.harmony_font_family, 10, QFont.Weight.Normal)
-        self.title_height = int(QFontMetricsF(self.title_ft).height())
-        self.content_height = int(QFontMetricsF(self.content_ft).height())
-        self.content_metri = QFontMetricsF(self.content_ft)
+        self._updateFonts()
         self.item_colors: dict[str, QColor] = {}
         self._profile_history: deque[FrameProfile] = deque(maxlen=30)
         self._profile_sections: list[tuple[str, float, float]] = []
@@ -285,6 +281,19 @@ class PerformanceOverlay(QWidget):
         self._debugging_restore = False
         self._resume_debug_collection = False
         self.hide()
+
+    def _updateFonts(self) -> None:
+        self.title_ft = theme.uiFont(15, QFont.Weight.Bold)
+        self.content_ft = theme.uiFont(10)
+        self.content_metri = QFontMetricsF(self.content_ft)
+        self.title_height = int(QFontMetricsF(self.title_ft).height())
+        self.content_height = int(self.content_metri.height())
+
+    @override
+    def changeEvent(self, event: QEvent) -> None:
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.FontChange:
+            self._updateFonts()
 
     def toggle(self) -> None:
         if not self.ctx.config.debug_mode:

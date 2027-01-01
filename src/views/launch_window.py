@@ -16,7 +16,6 @@ from PySide6.QtGui import (
     QCloseEvent,
     QColor,
     QFont,
-    QFontDatabase,
     QFontMetricsF,
     QIcon,
     QPainter,
@@ -88,16 +87,7 @@ class LaunchWindow(QWidget):
         self._background_color = QColor('#dddddd' if is_light else '#111111')
         self._text_color = QColor('black' if is_light else 'white')
         self._title_text = 'SouthsideMusic'
-        QFontDatabase.addApplicationFont(
-            os.path.join(
-                os.path.dirname(__file__),
-                '..',
-                '..',
-                'fonts',
-                'HARMONYOS_SANS_SC_REGULAR.ttf',
-            )
-        )
-        self._title_font = QFont('HarmonyOS Sans SC')
+        self._title_font = app.font()
         self._title_font.setPixelSize(18)
         self._title_font.setWeight(QFont.Weight.DemiBold)
         self._title_width = QFontMetricsF(self._title_font).horizontalAdvance(
@@ -119,6 +109,7 @@ class LaunchWindow(QWidget):
                     str(self.x()),
                     str(self.y()),
                     self._background_color.name(),
+                    self._title_font.family(),
                 ],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.DEVNULL,
@@ -333,12 +324,13 @@ class LaunchWindow(QWidget):
 
 if __name__ == '__main__':
     sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
-    from core.theme import syncSystemThemeColor
+    from core.theme import loadUiFont, syncSystemThemeColor
 
     QApplication.setHighDpiScaleFactorRoundingPolicy(
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
     )
     app = QApplication(sys.argv)
+    loadUiFont(app, sys.argv[4])
     syncSystemThemeColor()
     window = LaunchWindow(app)
     window.move(int(sys.argv[1]), int(sys.argv[2]))

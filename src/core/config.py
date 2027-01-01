@@ -68,6 +68,7 @@ def _writeConfigData(data: dict[str, Any]) -> None:
 @dataclass
 class Config:
     language: Literal['en_US', 'zh_CN'] = 'en_US'
+    ui_font_family: str = ''
     afk_secs: int = 180
 
     search_type: Literal['Songs', 'Playlists'] = 'Songs'

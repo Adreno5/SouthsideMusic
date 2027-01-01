@@ -6,7 +6,6 @@ from PySide6.QtGui import (
     QCursor,
     QEnterEvent,
     QFocusEvent,
-    QFont,
     QIcon,
     QMouseEvent,
     QPainter,
@@ -60,8 +59,10 @@ class SearchLineEdit(QLineEdit):
 
         self.expand_timer = EaseOutTimer(0.3, 3)
 
-        self.ft = QFont(font_family, point_size or 14)
-        self.setFont(self.ft)
+        font = theme.uiFont(point_size or 14)
+        if font.family() != font_family:
+            font.setFamily(font_family)
+        self.setFont(font)
 
         self.bg_color = QColor(0, 0, 0)
         self._repaintTick()

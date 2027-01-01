@@ -1,11 +1,12 @@
 import logging
+import os
 import sys
 
 from darkdetect import isDark as isDarkDarkdetect
 import darkdetect
-from qfluentwidgets import ThemeColor, qconfig, setThemeColor
+from qfluentwidgets import ThemeColor, qconfig, setFontFamilies, setThemeColor
 
-from PySide6.QtGui import QColor, QPalette
+from PySide6.QtGui import QColor, QFont, QFontDatabase, QFontMetrics, QPalette
 from PySide6.QtWidgets import QApplication
 
 if sys.platform == 'win32':
@@ -21,6 +22,47 @@ def _primaryColor() -> QColor:
 
 
 setattr(ThemeColor.PRIMARY, 'color', _primaryColor)
+
+
+def loadUiFont(app: QApplication, family: str) -> str:
+    path = os.path.join(
+        os.path.dirname(__file__), '..', '..', 'fonts', 'HARMONYOS_SANS_SC_REGULAR.ttf'
+    )
+    bundled = QFontDatabase.applicationFontFamilies(
+        QFontDatabase.addApplicationFont(path)
+    )
+    if not bundled:
+        _logger.warning('failed to load %s, using the system font', path)
+    default = bundled[0] if bundled else app.font().family()
+    if not family or not QFontDatabase.hasFamily(family):
+        family = default
+    applyUiFont(app, family, default)
+    return default
+
+
+def applyUiFont(app: QApplication, family: str, default: str) -> None:
+    families = [family]
+    if family != default:
+        sample = QFont(family)
+        sample.setStyleStrategy(QFont.StyleStrategy.NoFontMerging)
+        if not QFontMetrics(sample).inFont('你'):
+            families.append(default)
+    setFontFamilies(families)
+    font = app.font()
+    font.setFamilies(families)
+    app.setFont(font)
+    for widget in app.allWidgets():
+        font = widget.font()
+        if font.families() != families:
+            font.setFamilies(families)
+            widget.setFont(font)
+
+
+def uiFont(size: int, weight: QFont.Weight = QFont.Weight.Normal) -> QFont:
+    font = QApplication.font()
+    font.setPointSize(size)
+    font.setWeight(weight)
+    return font
 
 
 def readSystemThemeColor() -> QColor | None:

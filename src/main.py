@@ -44,6 +44,7 @@ from PySide6.QtWidgets import QApplication
 from views.launch_window import LaunchWindow
 from core.profiled_application import ProfiledApplication
 from core.config import loadConfig, saveConfig, Config, cfg
+from core import theme as themeModule
 
 QApplication.setHighDpiScaleFactorRoundingPolicy(
     Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
@@ -66,14 +67,15 @@ except (OSError, ValueError, UnicodeError):
 
     logging.getLogger(__name__).exception('failed to load config, using defaults')
 
+ctx = AppContext()
+ctx.app = app
+ctx.harmony_font_family = themeModule.loadUiFont(app, cfg.ui_font_family)
 launchwindow: LaunchWindow | None = LaunchWindow(
     app, cfg.debug_mode, separate_process=True
 )
 
 from views.dependences_window import DependencesWindow
 
-ctx = AppContext()
-ctx.app = app
 ctx.launch_window = launchwindow
 ctx.dependences_available = False
 ctx.dependences_window = DependencesWindow(ctx)
@@ -95,7 +97,6 @@ import glob
 
 from services.services import EventsServices
 
-from PySide6.QtGui import QFontDatabase
 from qfluentwidgets import setTheme, Theme
 import shiboken6
 
@@ -109,7 +110,6 @@ from core.audio_player import AudioPlayer
 from core.backend import initBackend
 from core.netease_backend import NeteaseCloudMusicBackend
 from core.playing_manager import PlayingManager
-from core import theme as themeModule
 from core.ws_server import ws_server, ws_handler
 from views.log_handler import LogHandler, hijackStreams, terminalSizeListen
 from views.search_page import SearchPage
@@ -570,23 +570,6 @@ def southsideMusic() -> None:
     themeModule.syncSystemThemeColor()
 
     app.processEvents()
-
-    launchwindow.subtitle('Loading fonts...')
-    _font_path = os.path.join(
-        os.path.dirname(_SRC_DIR), 'fonts', 'HARMONYOS_SANS_SC_REGULAR.ttf'
-    )
-    _font_families = QFontDatabase.applicationFontFamilies(
-        QFontDatabase.addApplicationFont(_font_path)
-    )
-    if _font_families:
-        harmony_font_family = _font_families[0]
-    else:
-        _logger.warning(
-            f'failed to load font {_font_path}, falling back to system font'
-        )
-        harmony_font_family = app.font().family()
-
-    ctx.harmony_font_family = harmony_font_family
 
     launchwindow.subtitle('Initializing services...')
 

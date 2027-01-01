@@ -4,7 +4,6 @@ from typing import override
 
 from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtGui import (
-    QFont,
     QFontMetricsF,
     QHideEvent,
     QPainter,
@@ -23,15 +22,13 @@ from services.events import Events, event_bus
 class NumberViewer(QWidget):
     def __init__(
         self,
-        font: str,
         ctx: AppContext,
         point_size: int = 14,
         animation_time: float = 0.3,
         power_number: int = 3,
     ) -> None:
         super().__init__()
-        self.ft = QFont(font, point_size)
-        self.metri = QFontMetricsF(self.ft)
+        self._point_size = point_size
         self.ctx = ctx
 
         self.animation_time = animation_time
@@ -41,16 +38,21 @@ class NumberViewer(QWidget):
         self.numbers = '1234567890'
         self.y_map: dict[int, EaseOutTimer] = {}
         self.width_map: dict[str, float] = {}
-        self.full_height = self.metri.ascent() + self.metri.descent()
 
         self.width_timer = EaseOutTimer(0.3, 2)
 
-        self._text_dirty = True
-
-        for char in self.numbers:
-            self.width_map[char] = self.metri.horizontalAdvance(char)
-
+        self._updateFont()
+        ctx.app.fontChanged.connect(self._updateFont)
         event_bus.subscribe(Events.REPAINT, self.updateDatas)
+
+    def _updateFont(self) -> None:
+        self.ft = theme.uiFont(self._point_size)
+        self.metri = QFontMetricsF(self.ft)
+        self.full_height = self.metri.height()
+        self.width_map.clear()
+        self._text_dirty = True
+        self.updateGeometry()
+        self.update()
 
     def updateDatas(self, _: float) -> None:
         if not self.isVisible():
@@ -145,8 +147,8 @@ class NumberViewer(QWidget):
 class SettableNumberViewer(NumberViewer):
     valueChanged = Signal(float)
 
-    def __init__(self, font: str, ctx: AppContext) -> None:
-        super().__init__(font, ctx, 22)
+    def __init__(self, ctx: AppContext) -> None:
+        super().__init__(ctx, 22)
 
     def setRange(self, min: float, max: float) -> None:
         self.min = min

@@ -111,9 +111,7 @@ class ScrollBar(QWidget):
         self.rangeChanged.emit(self._minimum, self._maximum)
 
     def setRange(self, minimum: int, maximum: int) -> None:
-        if minimum > maximum or (
-            minimum == self._minimum and maximum == self._maximum
-        ):
+        if minimum > maximum or (minimum == self._minimum and maximum == self._maximum):
             return
         self._minimum = minimum
         self._maximum = maximum

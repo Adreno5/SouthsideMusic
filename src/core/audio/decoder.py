@@ -73,11 +73,7 @@ def decodeTrack(
                 return
             if not force and pending_frames < _DECODE_BATCH_FRAMES:
                 return
-            block = (
-                pending[0]
-                if len(pending) == 1
-                else np.concatenate(pending, axis=0)
-            )
+            block = pending[0] if len(pending) == 1 else np.concatenate(pending, axis=0)
             assert buffer is not None
             for start in range(0, len(block), _DECODE_BATCH_FRAMES):
                 buffer.append(block[start : start + _DECODE_BATCH_FRAMES])

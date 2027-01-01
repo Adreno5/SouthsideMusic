@@ -17,9 +17,7 @@ class RingBlock:
 
 
 class AudioRing:
-    def __init__(
-        self, capacity_blocks: int, blocksize: int, channels: int = 2
-    ) -> None:
+    def __init__(self, capacity_blocks: int, blocksize: int, channels: int = 2) -> None:
         self.capacity_blocks = capacity_blocks
         self.blocksize = blocksize
         self.channels = channels

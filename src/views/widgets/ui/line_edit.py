@@ -99,6 +99,16 @@ class SearchLineEdit(LineEdit):
         if self.text():
             rect = self._clearRect()
             center = rect.center()
-            painter.drawLine(int(center.x() - 4), int(center.y() - 4), int(center.x() + 4), int(center.y() + 4))
-            painter.drawLine(int(center.x() - 4), int(center.y() + 4), int(center.x() + 4), int(center.y() - 4))
+            painter.drawLine(
+                int(center.x() - 4),
+                int(center.y() - 4),
+                int(center.x() + 4),
+                int(center.y() + 4),
+            )
+            painter.drawLine(
+                int(center.x() - 4),
+                int(center.y() + 4),
+                int(center.x() + 4),
+                int(center.y() - 4),
+            )
         painter.end()

@@ -3,7 +3,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from PySide6.QtCore import QPoint, QPointF, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QMouseEvent, QPainter, QPainterPath, QPaintEvent, QPen
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QMouseEvent,
+    QPainter,
+    QPainterPath,
+    QPaintEvent,
+    QPen,
+)
 from PySide6.QtWidgets import QSizePolicy, QWidget
 
 from core import theme
@@ -18,9 +26,7 @@ class _ComboItem:
 
 class _ComboPopup(QWidget):
     def __init__(self, combo: 'ComboBox') -> None:
-        super().__init__(
-            combo, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint
-        )
+        super().__init__(combo, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
         self._combo = combo
         self._hover_index = combo.currentIndex()
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
@@ -68,7 +74,9 @@ class _ComboPopup(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         is_dark = theme.isDark()
         rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        painter.setPen(QPen(QColor(0, 0, 0, 30) if not is_dark else QColor(255, 255, 255, 24), 1))
+        painter.setPen(
+            QPen(QColor(0, 0, 0, 30) if not is_dark else QColor(255, 255, 255, 24), 1)
+        )
         painter.setBrush(QColor(249, 249, 249) if not is_dark else QColor(43, 43, 43))
         painter.drawRoundedRect(rect, 7, 7)
 
@@ -77,7 +85,12 @@ class _ComboPopup(QWidget):
         painter.setFont(font)
         current = self._combo.currentIndex()
         for index, item in enumerate(self._items()):
-            row = QRectF(6, 6 + index * self._item_height, self.width() - 12, self._item_height - 2)
+            row = QRectF(
+                6,
+                6 + index * self._item_height,
+                self.width() - 12,
+                self._item_height - 2,
+            )
             if index == self._hover_index:
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(
@@ -87,7 +100,9 @@ class _ComboPopup(QWidget):
             if index == current:
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(theme.themeColor())
-                painter.drawRoundedRect(QRectF(row.left() + 3, row.center().y() - 7, 3, 14), 1.5, 1.5)
+                painter.drawRoundedRect(
+                    QRectF(row.left() + 3, row.center().y() - 7, 3, 14), 1.5, 1.5
+                )
             painter.setPen(QColor(255, 255, 255) if is_dark else QColor(0, 0, 0))
             text_rect = row.adjusted(12, 0, -8, 0)
             painter.drawText(
@@ -266,8 +281,10 @@ class ComboBox(QWidget):
         was_pressed = self._pressed
         self._pressed = False
         self.update()
-        if was_pressed and self.isEnabled() and self.rect().contains(
-            event.position().toPoint()
+        if (
+            was_pressed
+            and self.isEnabled()
+            and self.rect().contains(event.position().toPoint())
         ):
             self._showPopup()
         event.accept()

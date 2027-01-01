@@ -23,6 +23,8 @@ class IconWidget(QWidget):
         if self._icon is None:
             return
         painter = QPainter(self)
-        painter.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform)
+        painter.setRenderHints(
+            QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform
+        )
         paintIcon(painter, self._icon, QRectF(self.rect()))
         painter.end()

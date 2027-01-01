@@ -77,7 +77,11 @@ class Slider(SGLWidget):
             maximum = minimum
         self._minimum = minimum
         self._maximum = maximum
-        self.setValue(min(self._value, maximum) if self._value > maximum else max(self._value, minimum))
+        self.setValue(
+            min(self._value, maximum)
+            if self._value > maximum
+            else max(self._value, minimum)
+        )
 
     def setSingleStep(self, step: int) -> None:
         if step >= 1:
@@ -156,7 +160,9 @@ class Slider(SGLWidget):
     def wheelEvent(self, event: object) -> None:
         delta = event.angleDelta().y()  # type: ignore[attr-defined]
         if delta:
-            self.setValue(self._value + (self._singleStep if delta > 0 else -self._singleStep))
+            self.setValue(
+                self._value + (self._singleStep if delta > 0 else -self._singleStep)
+            )
             event.accept()  # type: ignore[attr-defined]
         else:
             event.ignore()  # type: ignore[attr-defined]
@@ -237,9 +243,13 @@ class Slider(SGLWidget):
             2 * radius,
         )
         painter.setBrush(QColor(255, 255, 255) if not is_dark else QColor(50, 50, 50))
-        painter.setPen(QPen(QColor(0, 0, 0, 30) if not is_dark else QColor(255, 255, 255, 26), 1))
+        painter.setPen(
+            QPen(QColor(0, 0, 0, 30) if not is_dark else QColor(255, 255, 255, 26), 1)
+        )
         painter.drawEllipse(handle_rect)
-        inner = handle_rect.adjusted(radius * 0.45, radius * 0.45, -radius * 0.45, -radius * 0.45)
+        inner = handle_rect.adjusted(
+            radius * 0.45, radius * 0.45, -radius * 0.45, -radius * 0.45
+        )
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(theme.themeColor())
         painter.drawEllipse(inner)

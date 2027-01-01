@@ -22,9 +22,7 @@ class _DialogCard(QWidget):
         rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
         is_dark = theme.isDark()
         painter.setBrush(QColor(43, 43, 43) if is_dark else QColor(249, 249, 249))
-        painter.setPen(
-            QColor(255, 255, 255, 26) if is_dark else QColor(0, 0, 0, 26)
-        )
+        painter.setPen(QColor(255, 255, 255, 26) if is_dark else QColor(0, 0, 0, 26))
         painter.drawRoundedRect(rect, 8, 8)
         painter.end()
 
@@ -32,17 +30,13 @@ class _DialogCard(QWidget):
 class MessageBoxBase(QDialog):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setWindowFlags(
-            Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint
-        )
+        self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setModal(True)
 
         window = self._targetWindow(parent)
         if window is not None:
-            self.setGeometry(
-                QRect(window.mapToGlobal(QPoint(0, 0)), window.size())
-            )
+            self.setGeometry(QRect(window.mapToGlobal(QPoint(0, 0)), window.size()))
 
         self.widget = _DialogCard(self)
         self.widget.resize(460, 360)

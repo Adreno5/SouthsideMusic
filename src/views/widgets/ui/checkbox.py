@@ -73,7 +73,9 @@ class CheckBox(QCheckBox):
                 border_color = theme.themeColor()
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.setPen(QPen(border_color, 1.4))
-            painter.drawRoundedRect(indicator.adjusted(0.7, 0.7, -0.7, -0.7), radius, radius)
+            painter.drawRoundedRect(
+                indicator.adjusted(0.7, 0.7, -0.7, -0.7), radius, radius
+            )
             pen_color = QColor(255, 255, 255) if is_dark else QColor(0, 0, 0)
 
         if checked:

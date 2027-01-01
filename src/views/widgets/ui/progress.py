@@ -74,8 +74,12 @@ class ProgressBar(SGLWidget):
             self._displayValue = float(value)
             self.update()
 
-    def setCustomBarColor(self, light: QColor | str, dark: QColor | str | None = None) -> None:
-        self._barColor = QColor(dark if (dark is not None and theme.isDark()) else light)
+    def setCustomBarColor(
+        self, light: QColor | str, dark: QColor | str | None = None
+    ) -> None:
+        self._barColor = QColor(
+            dark if (dark is not None and theme.isDark()) else light
+        )
         self.update()
 
     def setError(self, error: bool) -> None:
@@ -150,17 +154,26 @@ class ProgressRing(ProgressBar):
         painter = self.beginPaint()
         renderBackdrop(painter, self)
         rect = QRectF(self.rect()).adjusted(
-            self._strokeWidth / 2, self._strokeWidth / 2, -self._strokeWidth / 2, -self._strokeWidth / 2
+            self._strokeWidth / 2,
+            self._strokeWidth / 2,
+            -self._strokeWidth / 2,
+            -self._strokeWidth / 2,
         )
         track = QColor(255, 255, 255, 22) if theme.isDark() else QColor(0, 0, 0, 22)
-        painter.setPen(QPen(track, self._strokeWidth, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        painter.setPen(
+            QPen(
+                track, self._strokeWidth, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap
+            )
+        )
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawEllipse(rect)
 
         span = max(self._maximum - self._minimum, 1)
         ratio = max(0.0, min((self._displayValue - self._minimum) / span, 1.0))
         color = self._barColor if self._barColor is not None else theme.themeColor()
-        pen = QPen(color, self._strokeWidth, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+        pen = QPen(
+            color, self._strokeWidth, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap
+        )
         painter.setPen(pen)
         painter.drawArc(rect, 90 * 16, int(-360 * 16 * ratio))
         painter.end()
@@ -277,13 +290,19 @@ class IndeterminateProgressRing(_IndeterminateBase):
         painter = self.beginPaint()
         renderBackdrop(painter, self)
         stroke = self._strokeWidth
-        rect = QRectF(self.rect()).adjusted(stroke / 2, stroke / 2, -stroke / 2, -stroke / 2)
+        rect = QRectF(self.rect()).adjusted(
+            stroke / 2, stroke / 2, -stroke / 2, -stroke / 2
+        )
         track = QColor(255, 255, 255, 22) if theme.isDark() else QColor(0, 0, 0, 22)
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.setPen(QPen(track, stroke, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        painter.setPen(
+            QPen(track, stroke, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+        )
         painter.drawEllipse(rect)
 
-        pen = QPen(theme.themeColor(), stroke, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+        pen = QPen(
+            theme.themeColor(), stroke, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap
+        )
         painter.setPen(pen)
         painter.drawArc(rect, int(self._phase * 360 * 16), int(-120 * 16))
         painter.end()

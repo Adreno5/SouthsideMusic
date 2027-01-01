@@ -116,9 +116,7 @@ class RoundMenu(QWidget):
                 rects.append((QRectF(0, y, width, self._separator_height), None))
                 y += self._separator_height
             else:
-                rects.append(
-                    (QRectF(0, y, width, self._item_height), action)
-                )
+                rects.append((QRectF(0, y, width, self._item_height), action))
                 y += self._item_height
         return rects
 
@@ -245,7 +243,9 @@ class RoundMenu(QWidget):
 
         for index, (row_rect, action) in enumerate(self._itemRects()):
             if action is None:
-                painter.setPen(QColor(0, 0, 0, 26) if not is_dark else QColor(255, 255, 255, 26))
+                painter.setPen(
+                    QColor(0, 0, 0, 26) if not is_dark else QColor(255, 255, 255, 26)
+                )
                 y = int(row_rect.center().y())
                 painter.drawLine(10, y, self.width() - 10, y)
                 continue
@@ -254,9 +254,7 @@ class RoundMenu(QWidget):
                 painter.setBrush(
                     QColor(255, 255, 255, 18) if is_dark else QColor(0, 0, 0, 14)
                 )
-                painter.drawRoundedRect(
-                    row_rect.adjusted(5, 1, -5, -1), 4, 4
-                )
+                painter.drawRoundedRect(row_rect.adjusted(5, 1, -5, -1), 4, 4)
             enabled = action.isEnabled()
             if not enabled:
                 painter.setOpacity(0.4)
@@ -267,8 +265,12 @@ class RoundMenu(QWidget):
                 paintIcon(painter, action.icon(), icon_rect, None)
                 x += 24
             painter.setPen(text_color)
-            text_rect = QRectF(x, row_rect.top(), row_rect.width() - x - 12, row_rect.height())
-            elided = metrics.elidedText(action.text(), Qt.TextElideMode.ElideRight, int(text_rect.width()))
+            text_rect = QRectF(
+                x, row_rect.top(), row_rect.width() - x - 12, row_rect.height()
+            )
+            elided = metrics.elidedText(
+                action.text(), Qt.TextElideMode.ElideRight, int(text_rect.width())
+            )
             painter.drawText(
                 text_rect,
                 Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,

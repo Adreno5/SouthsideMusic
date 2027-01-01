@@ -4,7 +4,15 @@ import shiboken6
 from enum import Enum
 
 from PySide6.QtCore import QPropertyAnimation, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QMouseEvent, QPainter, QPainterPath, QPen
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QFontMetrics,
+    QMouseEvent,
+    QPainter,
+    QPainterPath,
+    QPen,
+)
 from PySide6.QtWidgets import QApplication, QGraphicsOpacityEffect, QWidget
 
 from core import theme
@@ -151,7 +159,11 @@ class InfoBar(QWidget):
         top_base = 60
         bottom_base = height - 60 - self._height
         position = self._position
-        if position in (InfoBarPosition.TOP, InfoBarPosition.TOP_RIGHT, InfoBarPosition.TOP_LEFT):
+        if position in (
+            InfoBarPosition.TOP,
+            InfoBarPosition.TOP_RIGHT,
+            InfoBarPosition.TOP_LEFT,
+        ):
             y = top_base + index * (self._height + 8)
         elif position in (
             InfoBarPosition.BOTTOM,
@@ -262,7 +274,9 @@ class InfoBar(QWidget):
             painter.setPen(text_color)
             painter.drawText(
                 QRectF(text_x, y, text_width, height),
-                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap,
+                Qt.AlignmentFlag.AlignLeft
+                | Qt.AlignmentFlag.AlignTop
+                | Qt.TextFlag.TextWordWrap,
                 self._title,
             )
             y += height
@@ -275,7 +289,9 @@ class InfoBar(QWidget):
             )
             painter.drawText(
                 QRectF(text_x, y, text_width, self._height - y - 10),
-                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap,
+                Qt.AlignmentFlag.AlignLeft
+                | Qt.AlignmentFlag.AlignTop
+                | Qt.TextFlag.TextWordWrap,
                 self._content,
             )
 
@@ -288,8 +304,12 @@ class InfoBar(QWidget):
             )
             close_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
             painter.setPen(close_pen)
-            painter.drawLine(int(close_x - 4), int(close_y - 4), int(close_x + 4), int(close_y + 4))
-            painter.drawLine(int(close_x - 4), int(close_y + 4), int(close_x + 4), int(close_y - 4))
+            painter.drawLine(
+                int(close_x - 4), int(close_y - 4), int(close_x + 4), int(close_y + 4)
+            )
+            painter.drawLine(
+                int(close_x - 4), int(close_y + 4), int(close_x + 4), int(close_y - 4)
+            )
         painter.end()
 
     @classmethod
@@ -339,7 +359,9 @@ class InfoBar(QWidget):
         parent: QWidget | None = None,
         isClosable: bool = True,
     ) -> 'InfoBar | None':
-        return cls.new('success', title, content, duration, position, parent, isClosable)
+        return cls.new(
+            'success', title, content, duration, position, parent, isClosable
+        )
 
     @classmethod
     def warning(
@@ -351,7 +373,9 @@ class InfoBar(QWidget):
         parent: QWidget | None = None,
         isClosable: bool = True,
     ) -> 'InfoBar | None':
-        return cls.new('warning', title, content, duration, position, parent, isClosable)
+        return cls.new(
+            'warning', title, content, duration, position, parent, isClosable
+        )
 
     @classmethod
     def error(

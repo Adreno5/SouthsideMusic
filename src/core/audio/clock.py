@@ -28,8 +28,7 @@ class PlaybackClock:
         try:
             latency = max(
                 0.0,
-                float(time_info.outputBufferDacTime)
-                - float(time_info.currentTime),
+                float(time_info.outputBufferDacTime) - float(time_info.currentTime),
             )
         except (AttributeError, TypeError, ValueError):
             latency = 0.0

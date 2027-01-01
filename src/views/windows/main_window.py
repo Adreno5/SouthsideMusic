@@ -31,7 +31,12 @@ from PySide6.QtWidgets import (
     QSpacerItem,
     QStackedWidget,
 )
-from views.widgets.ui import InfoBar, SBaseWindow, TransparentPushButton, TransparentToolButton
+from views.widgets.ui import (
+    InfoBar,
+    SBaseWindow,
+    TransparentPushButton,
+    TransparentToolButton,
+)
 from services.events import Events, event_bus
 from PySide6.QtGui import QCloseEvent, QColor, QKeyEvent, QPainter
 from views.widgets.list_widget import SListWidget, setTransparentBackground
@@ -90,11 +95,7 @@ class MainWindow(SBaseWindow):
             self._launchwindow.subtitle('Creating rediscovery page...')
         ctx.rediscovery_page = RediscoveryPage(ctx)
 
-        self.setWindowIcon(
-            QIcon(
-                str(APP_ROOT / 'icons' / 'app.ico')
-            )
-        )
+        self.setWindowIcon(QIcon(str(APP_ROOT / 'icons' / 'app.ico')))
 
         self.contents_widget = QStackedWidget()
         setTransparentBackground(self.contents_widget)

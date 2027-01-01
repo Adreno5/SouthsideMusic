@@ -19,7 +19,7 @@ from core.audio.decoder import (
     decodeTrack,
 )
 from core.audio.growing import GrowingReader, GrowingSource, StreamingDecoder
-from core.loudness import getAdjustedGainFactor
+from core.loudness import Meter, getAdjustedGainFactor
 from core.pcm_buffer import PcmBuffer
 
 
@@ -80,6 +80,8 @@ class AudioDecoderTests(unittest.TestCase):
         gain = getAdjustedGainFactor(-16, track)
         self.assertTrue(np.isfinite(gain))
         self.assertGreater(gain, 0.0)
+        loudness = Meter(48000).integratedLoudness(track.samples[:])
+        self.assertAlmostEqual(gain, 10 ** ((-16 - loudness) / 20))
         growing = GrowingSource(2)
         growing.append(np.ones((96000, 2), dtype=np.float32) * 0.2)
         growing.markComplete()
@@ -124,9 +126,7 @@ class AudioDecoderTests(unittest.TestCase):
             path = Path(directory) / 'stream.part'
             source = GrowingSource(2)
             reader = GrowingReader(path)
-            decoder = StreamingDecoder(
-                reader, source, sample_rate=48000, channels=2
-            )
+            decoder = StreamingDecoder(reader, source, sample_rate=48000, channels=2)
             decoder.start()
             seen_early = False
             done_download = threading.Event()
@@ -166,9 +166,7 @@ class AudioDecoderTests(unittest.TestCase):
             path = Path(directory) / 'cancel.part'
             source = GrowingSource(2)
             reader = GrowingReader(path)
-            decoder = StreamingDecoder(
-                reader, source, sample_rate=48000, channels=2
-            )
+            decoder = StreamingDecoder(reader, source, sample_rate=48000, channels=2)
             decoder.start()
             reader.write(encoded[:65536])
             deadline = time.perf_counter() + 2.0

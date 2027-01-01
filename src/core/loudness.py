@@ -12,6 +12,10 @@ from core.audio_decode import FileAudioSegment
 if TYPE_CHECKING:
     from pydub import AudioSegment
 
+    from core.audio.decoder import PreparedAudioBuffer
+    from core.audio.growing import GrowingSource
+    from core.pcm_buffer import PcmBuffer
+
 _logger = logging.getLogger(__name__)
 
 
@@ -183,7 +187,9 @@ class Meter(object):
         self.overlap = overlap
         self.blockwise_loudness = []
 
-    def integratedLoudness(self, data: np.ndarray | FileAudioSegment) -> float:
+    def integratedLoudness(
+        self, data: np.ndarray | FileAudioSegment | PcmBuffer | GrowingSource
+    ) -> float:
         if isinstance(data, FileAudioSegment):
             numChannels = 2 if data.channels == 2 else 1
             numSamples = data.frames * data.channels // numChannels
@@ -198,12 +204,21 @@ class Meter(object):
                 for start in range(0, data.frames, 65536)
             )
         else:
-            validAudio(data, self.rate, self.block_size)
-            array_data = cast(np.ndarray, data)
-            numChannels = data.shape[1] if data.ndim == 2 else 1
-            numSamples = len(data)
+            array_data = cast('np.ndarray | PcmBuffer | GrowingSource', data)
+            numSamples = len(array_data)
+            if isinstance(array_data, np.ndarray):
+                validAudio(array_data, self.rate, self.block_size)
+                numChannels = array_data.shape[1] if array_data.ndim == 2 else 1
+            else:
+                numChannels = array_data.channels
+                if numSamples < self.block_size * self.rate:
+                    raise ValueError(
+                        'Audio must have length greater than the block size.'
+                    )
             chunks = (
-                array_data[start : start + 65536].reshape(-1, numChannels).copy()
+                array_data[start : min(start + 65536, numSamples)]
+                .reshape(-1, numChannels)
+                .copy()
                 for start in range(0, numSamples, 65536)
             )
         G = [1.0, 1.0, 1.0, 1.41, 1.41]
@@ -412,7 +427,12 @@ class Meter(object):
             raise ValueError('Invalid filter class:', self._filter_class)
 
 
-def getAdjustedGainFactor(target_lufs: float, audio: AudioSegment) -> float:
+def getAdjustedGainFactor(
+    target_lufs: float, audio: AudioSegment | PreparedAudioBuffer
+) -> float:
+    if hasattr(audio, 'samples'):
+        loudness = Meter(audio.sample_rate).integratedLoudness(audio.samples)
+        return float(10 ** ((target_lufs - loudness) / 20.0))
     return getAdjustedGainFactorImpl(target_lufs, audio)
 
 

@@ -33,6 +33,99 @@ def _isValidWidget(widget: object) -> bool:
 
 
 TRANSLATIONS: dict[str, list[str]] = {
+    'playlist_import.title': ['Import playlist', '导入歌单'],
+    'playlist_import.description': [
+        'Paste a public playlist link or one song per line. Review NetEase matches before saving.',
+        '粘贴公开歌单链接或每行一首的曲目清单，核对网易云匹配结果后再保存。',
+    ],
+    'playlist_import.placeholder': [
+        'Paste a link or share message, or press Enter to import',
+        '粘贴链接或分享文字，也可以输入后按回车',
+    ],
+    'playlist_import.platforms': [
+        'Bilibili Spotify Kugou Kuwo Apple Music QQ Music NetEase Deezer YouTube',
+        'B站 哔哩哔哩 收藏夹 Bilibili Spotify 酷狗 酷我 Apple Music 苹果音乐 QQ音乐 网易云 Deezer YouTube',
+    ],
+    'playlist_import.bilibili': ['Bilibili favorites', '哔哩哔哩公开收藏夹'],
+    'playlist_import.spotify': ['Spotify', 'Spotify'],
+    'playlist_import.kugou': ['Kugou', '酷狗音乐'],
+    'playlist_import.kuwo': ['Kuwo', '酷我音乐'],
+    'playlist_import.apple': ['Apple Music', 'Apple Music'],
+    'playlist_import.qq': ['QQ Music', 'QQ 音乐'],
+    'playlist_import.netease': ['NetEase CloudMusic', '网易云音乐'],
+    'playlist_import.deezer': ['Deezer', 'Deezer'],
+    'playlist_import.youtube': ['YouTube / YouTube Music', 'YouTube / YouTube Music'],
+    'playlist_import.text': ['Song list', '曲目清单'],
+    'playlist_import.source': ['Source', '来源平台'],
+    'playlist_import.choose': ['Choose a source', '请选择平台'],
+    'playlist_import.retry': ['Retry', '重新读取'],
+    'playlist_import.pause': ['Pause', '暂停搜索'],
+    'playlist_import.resume': ['Resume', '继续搜索'],
+    'playlist_import.keywords': ['Select a row to edit keywords', '选择一行修改关键词'],
+    'playlist_import.search': ['Search again', '重新搜索'],
+    'playlist_import.alternatives': ['Choose another match', '选择其他匹配结果'],
+    'playlist_import.destination': ['Save to', '保存到'],
+    'playlist_import.local': ['New local folder', '新建本地收藏夹'],
+    'playlist_import.name': ['Folder name', '收藏夹名称'],
+    'playlist_import.cloud': ['NetEase · {name}', '网易云 · {name}'],
+    'playlist_import.login': [
+        'Sign in to use NetEase playlists',
+        '登录后可选网易云歌单',
+    ],
+    'playlist_import.no_cloud': [
+        'No editable playlists available',
+        '暂无可选的网易云歌单',
+    ],
+    'playlist_import.confirm': ['Import {count} selected', '导入已选的 {count} 首'],
+    'playlist_import.unknown': [
+        'Unknown link. Choose the source above or paste the full playlist link.',
+        '未识别出平台。请在上方选择来源，或重新粘贴完整歌单链接。',
+    ],
+    'playlist_import.loading': ['Reading playlist…', '正在读取歌单…'],
+    'playlist_import.failed': [
+        'No tracks found. Check the source, network and link. The playlist may be private or empty.',
+        '未读到曲目。请检查来源平台、网络和链接，确认歌单已公开且不为空。',
+    ],
+    'playlist_import.incomplete': [
+        'Only {count} of {total} tracks were available. Paste a full track list to match the rest.',
+        '仅能读取 {count} / {total} 首。可返回设置页粘贴完整曲目清单。',
+    ],
+    'playlist_import.preview': [
+        'The public page shows {count} tracks. Longer playlists may be incomplete.',
+        '公开页面提供了 {count} 首，较长的歌单可能只显示部分曲目。',
+    ],
+    'playlist_import.waiting': ['Pending', '待搜索'],
+    'playlist_import.missing': ['No match', '未找到'],
+    'playlist_import.search_failed': ['Search failed', '搜索失败'],
+    'playlist_import.matching': [
+        'Searching NetEase · {done} / {count} · {checked} selected',
+        '正在搜索网易云 · {done} / {count} · 已选 {checked} 首',
+    ],
+    'playlist_import.review': [
+        '{checked} of {count} selected. Check each match or select a row to search again.',
+        '共 {count} 首，已选 {checked} 首。请核对勾选结果，选中一行可换歌或重搜。',
+    ],
+    'playlist_import.paused': [
+        'Paused · {done} / {count} searched · {checked} selected',
+        '已暂停 · 已搜索 {done} / {count} 条 · 已选 {checked} 首',
+    ],
+    'playlist_import.rename': [
+        'Enter a new, unused folder name.',
+        '请填写收藏夹名称，不能与已有收藏夹重名。',
+    ],
+    'playlist_import.saving': ['Saving to NetEase…', '正在保存到网易云…'],
+    'playlist_import.write_failed': [
+        'NetEase confirmed {count} additions before the error. Check your playlist and try again.',
+        '网易云已确认添加 {count} 首，其余未能确认。请检查歌单后重试。',
+    ],
+    'playlist_import.duplicates': [
+        'All selected songs are already in this playlist.',
+        '所选歌曲都已在这个歌单里。',
+    ],
+    'playlist_import.saved': [
+        'Added {count} songs to {name}.',
+        '已将 {count} 首歌曲添加到「{name}」。',
+    ],
     'rediscovery.title': ['Rediscover your favorites', '重新发现收藏'],
     'rediscovery.entry_button': ['Rediscover', '重新发现'],
     'rediscovery.entry_description': [

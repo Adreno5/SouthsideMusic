@@ -106,6 +106,7 @@ from views.eq_editor import EQEditor
 from views.error_popup import ErrorPopupWindow
 from views.list_widget import SScrollArea, setTransparentBackground
 from views.number_viewer import NumberViewer, SettableNumberViewer
+from views.playlist_import_dialog import PlaylistImportDialog
 
 if TYPE_CHECKING:
     from core.audio_player import AudioPlayer
@@ -665,6 +666,8 @@ class SettingPage(QWidget):
         self.search_input.setAccessibleName(tr('setting_page.search_placeholder'))
         self.font_search.setPlaceholderText(tr('setting_page.font_search'))
         self.font_search.setAccessibleName(tr('setting_page.font_search'))
+        self.import_input.setPlaceholderText(tr('playlist_import.placeholder'))
+        self.import_input.setAccessibleName(tr('playlist_import.title'))
         self.font_grid.setAccessibleName(tr('setting_page.font'))
         self.font_grid.viewport().update()
         self._filterSettings()
@@ -735,8 +738,48 @@ class SettingPage(QWidget):
         self._addBeatSection()
         self._addBeatEffectsSection()
 
+        self._addGroup('playlist_import.title', 'playlist_import.description')
+        self.import_input = LineEdit()
+        self.import_input.setMaxLength(1_000_000)
+        self.import_input.setPlaceholderText(tr('playlist_import.placeholder'))
+        self.import_input.setAccessibleName(tr('playlist_import.title'))
+        self.addSeparateWidget(
+            self.import_input,
+            search_keys=(
+                'playlist_import.title',
+                'playlist_import.description',
+                'playlist_import.platforms',
+            ),
+        )
+        self._import_timer = QTimer(self)
+        self._import_timer.setSingleShot(True)
+        self._import_timer.setInterval(250)
+        self._import_timer.timeout.connect(self._importPlaylist)
+        self._import_length = 0
+        self.import_input.textEdited.connect(self._onImportEdited)
+        self.import_input.returnPressed.connect(self._importPlaylist)
+
         for slider in self.findChildren(QSlider):
             slider.wheelEvent = lambda e: e.ignore()  # type: ignore[method-assign]
+
+    def _onImportEdited(self, text: str) -> None:
+        self._import_timer.stop()
+        if len(text) - self._import_length > 5:
+            self._import_timer.start()
+        self._import_length = len(text)
+
+    def _importPlaylist(self) -> None:
+        self._import_timer.stop()
+        text = self.import_input.text().strip()
+        if not text:
+            return
+        dialog = PlaylistImportDialog(self.ctx, text)
+        if dialog.exec():
+            self.import_input.clear()
+        else:
+            self.import_input.selectAll()
+        self._import_length = 0
+        dialog.deleteLater()
 
     def _addAppSection(self) -> None:
         self.app_section = self.addSection(
@@ -2521,8 +2564,13 @@ class SettingPage(QWidget):
             )
             section.setSearching(bool(terms))
         for group in self._groups:
+            layout = cast(QVBoxLayout, group.layout())
             group.setVisible(
-                any(not s.isHidden() for s in group.findChildren(SectionContainer))
+                any(
+                    not widget.isHidden()
+                    for i in range(1, layout.count())
+                    if (item := layout.itemAt(i)) and (widget := item.widget())
+                )
             )
         self.no_results_label.setVisible(bool(terms) and not has_results)
         self.reloadAllLayouts()
@@ -2675,7 +2723,7 @@ class SettingPage(QWidget):
     ) -> None:
         self._search_widgets.append((widget, self._current_section, search_keys))
         if self._current_section is None:
-            self.options_layout.addWidget(widget)
+            (self._current_group_layout or self.options_layout).addWidget(widget)
             return
         self._current_section.addWidget(widget)
 

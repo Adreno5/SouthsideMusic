@@ -474,6 +474,7 @@ class NeteaseCloudMusicBackend(MusicServiceBackend):
                     id=str(p['id']),
                     song_count=p.get('trackCount'),
                     special_type=p.get('specialType'),
+                    subscribed=bool(p.get('subscribed')),
                 )
                 for p in data
             ]
@@ -516,15 +517,13 @@ class NeteaseCloudMusicBackend(MusicServiceBackend):
 
     def getPlaylistTracks(self, playlist_id: str) -> list[SongStorable]:
         with ncm.getCurrentSession():
-            response = apis.playlist.getPlaylistAllTracks(int(playlist_id))
-            assert isinstance(response, dict), 'Invalid Response'
-            assert response.get('code') == 200, f'API Error: {response}'
-            songs = response['songs']  # type: ignore
+            detail = apis.playlist.getPlaylistInfo(int(playlist_id))
+            ids = [entry['id'] for entry in detail['playlist']['trackIds']]
             result: list[SongStorable] = []
-            for s in songs:
-                storable = self._songStorableFromApiSong(s)
-                if storable is not None:
-                    result.append(storable)
+            for offset in range(0, len(ids), 1000):
+                response = apis.track.getTrackDetail(ids[offset : offset + 1000])
+                assert response.get('code') == 200, f'API Error: {response}'
+                result.extend(self._songsFromApiSongs(response['songs']))
             return result
 
     def getUserVipType(self) -> int | str:

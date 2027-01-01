@@ -84,11 +84,15 @@ class FavoritesManager:
     def _saveAsync(self) -> None:
         _favorites_writer.submit(self._save)
 
-    def addFolder(self, folder_name: str) -> LocalFolderInfo:
+    def addFolder(
+        self, folder_name: str, songs: list[SongStorable] | None = None
+    ) -> LocalFolderInfo:
         with self._lock:
-            folder = LocalFolderInfo(folder_name=folder_name, songs=[])
+            folder = LocalFolderInfo(folder_name=folder_name, songs=songs or [])
             self.folders.append(folder)
             self._saveAsync()
+            if songs:
+                self.ensureFolderFirstImage(folder)
             return folder
 
     def removeFolder(self, folder_name: str) -> bool:

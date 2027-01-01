@@ -766,6 +766,25 @@ class SettingPageTests(unittest.TestCase):
         self.page.search_input.setText('调性')
         self.assertTrue(self.page.no_results_label.isVisible())
 
+    def test_import_is_last_and_accepts_share_text_once(self) -> None:
+        self.page.advanced_settings_box.setChecked(False)
+        self.page.search_input.setText('酷狗')
+        field = self.page.import_input
+        self.assertTrue(field.isVisible())
+        self.assertIs(field.parentWidget(), self.page._groups[-1])
+        self.assertEqual(field.parentWidget().layout().count(), 2)
+        link = 'https://www.kugou.com/songlist/gcid_ab23/'
+        with patch('views.setting_page.PlaylistImportDialog') as dialog:
+            dialog.return_value.exec.return_value = 0
+            field.insert(link)
+            QTest.qWait(350)
+            dialog.assert_called_once_with(self.page.ctx, link)
+            self.assertEqual(field.text(), link)
+            dialog.return_value.exec.return_value = 1
+            field.returnPressed.emit()
+            self.assertEqual(dialog.call_count, 2)
+            self.assertEqual(field.text(), '')
+
     def test_search_filters_names_and_hides_empty_groups(self) -> None:
         self.page.search_input.setText('输出设备')
         self.assertTrue(self._card('setting_page.output_device').isVisible())

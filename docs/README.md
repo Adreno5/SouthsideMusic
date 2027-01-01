@@ -208,6 +208,14 @@ Favorites can display either a local folder or a NetEase cloud playlist. Local f
 
 Song export supports `.mp3`, `.m4a`, `.flac`, `.wav`, `.ogg`, and `.opus`. Southside Music writes available cover art, lyrics, album, artist, and track metadata into the exported file, and can either keep the original audio or render the current playback effects into the export.
 
+### Import a playlist
+
+Paste a public link or share message into **Import playlist** at the bottom of Settings. Supported sources include public Bilibili favorites, Spotify, Kugou, Kuwo, Apple Music, QQ Music, NetEase CloudMusic, Deezer, YouTube and YouTube Music. Change the source at the top of the dialog if detection is incorrect.
+
+Southside Music searches NetEase using video titles for Bilibili and YouTube, and song titles and artists for other services. NetEase playlists keep their original tracks. Select a row to edit the search or choose a different match. Confirm to save checked songs to a new local folder or, when signed in, an existing NetEase playlist. Duplicate songs are skipped.
+
+Some public pages show only a preview, and unavailable videos may lack titles. Check the count in the dialog. You can also paste a full list into the same field, one song per line.
+
 ### Rediscover Your Favorites
 
 Home has a compact horizontal **Rediscover your favorites** entry at the top, separate from the four playback mode cards. It opens a dedicated page containing all local favorites. Favorite folders and cloud playlists have a compact **Rediscover** button that opens the page for that list only. **A fresh mix** favors lower playback counts and older listens; **Rarely heard** starts with the least-played songs; **Long time no listen** brings back previously played favorites. Songs heard within 24 hours and the current song are placed later when alternatives are available.

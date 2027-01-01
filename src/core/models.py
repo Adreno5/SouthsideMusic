@@ -693,6 +693,7 @@ class CloudFolderInfo:
     id: str
     song_count: int | None = None
     special_type: int | None = None
+    subscribed: bool = False
 
 
 @dataclass

@@ -1,0 +1,6 @@
+- Writes in Chinese and expects replies/summaries in Chinese. Confidence: 0.6
+- Published release notes (release-note title/body) should be in English, even though conversation and code comments may be Chinese. Confidence: 0.55
+- Prefers GUI apps to stay invisible during normal/success paths (background checks, startup): windows or dialogs should only appear when something is missing, failed, or requires the user's decision. Confidence: 0.55
+- Wants model/engine pickers to be extensible catalogs offering many options, each annotated inline with resource cost (disk, RAM, VRAM) and performance/quality expectation so options can be compared in the dropdown. Confidence: 0.55
+- Downloads (model files, runtimes) should use multi-threaded segmented downloading (HTTP Range with concurrent threads), not plain single-stream, with single-stream only as a fallback. Confidence: 0.6
+- All downloading should be routed through the single shared downloader module (core/downloader.py) — when a new download need appears, improve that module and migrate every other download call site to it instead of adding per-feature download code. Confidence: 0.7

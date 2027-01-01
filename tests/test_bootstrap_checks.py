@@ -4,11 +4,13 @@ import hashlib
 import os
 import sys
 import tempfile
+import threading
 import unittest
 import zipfile
 from io import BytesIO
 from pathlib import Path
 from unittest.mock import Mock, patch
+from urllib.request import Request
 
 from PySide6.QtWidgets import QApplication, QProgressBar
 
@@ -110,6 +112,124 @@ class BootstrapImportCheckTests(unittest.TestCase):
 
 
 class BootstrapWheelTests(unittest.TestCase):
+    def test_missing_packages_start_install_without_mirror_selection(self) -> None:
+        window = Mock()
+        required = [bootstrap.RequirementInfo('demo', '1')]
+        with (
+            patch.object(bootstrap, 'getRequirements', return_value=required),
+            patch.object(bootstrap, 'getInstalledPackages', return_value=[]),
+            patch.object(bootstrap, 'isFullPySideInstalled', return_value=True),
+            patch.object(bootstrap, 'FREE_THREADED_PYTHON_EXE') as runtime,
+        ):
+            runtime.exists.return_value = False
+            bootstrap.BootstrapWindow._checkRequirements(window)
+        window.installRequirements.assert_called_once_with()
+        window.allDone.emit.assert_not_called()
+
+    def test_index_waits_for_compatible_version_and_resolves_relative_links(
+        self,
+    ) -> None:
+        index = bootstrap.WheelIndex(bootstrap.MIRRORS['PyPI'], Path(sys.executable))
+        ready = threading.Barrier(len(bootstrap.MIRRORS), timeout=3)
+
+        def fetch(url: str, accept: str, **kwargs: object) -> bytes:
+            ready.wait()
+            version = 2 if url.startswith(bootstrap.MIRRORS['Huawei']) else 1
+            return (
+                f'<a href="../../packages/demo-{version}-py3-none-any.whl">demo</a>'
+            ).encode()
+
+        with (
+            patch.object(bootstrap, 'fetchBytes', side_effect=fetch) as requests,
+            patch.object(index, '_writeCacheEntries'),
+        ):
+            wheel = index.resolve(bootstrap.RequirementInfo('demo', '2'))
+        self.assertEqual(requests.call_count, len(bootstrap.MIRRORS))
+        self.assertIsNotNone(wheel)
+        self.assertEqual(
+            wheel.url,
+            'https://repo.huaweicloud.com/repository/pypi/packages/demo-2-py3-none-any.whl',
+        )
+
+    def test_each_package_follows_the_leader_without_waiting_for_slow_reads(
+        self,
+    ) -> None:
+        block = 64 * 1024
+        payload = b'PK' + bytes(block * 4 - 2)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            for name, winner in [('first', 'a'), ('second', 'b')]:
+                progress: list[int | None] = []
+                wheel = bootstrap.WheelFile(
+                    f'{name}.whl',
+                    f'https://a/{name}.whl',
+                    hashlib.sha256(payload).hexdigest(),
+                    '1',
+                    '',
+                    on_progress=progress.append,
+                )
+                other = f'https://b/{name}.whl'
+                ready = threading.Barrier(2, timeout=3)
+                leading = threading.Event()
+                release = threading.Event()
+                closed = threading.Event()
+
+                def openMirror(request: Request, timeout: float) -> BytesIO:
+                    ready.wait()
+                    stream = BytesIO(payload)
+                    stream.headers = {'Content-Length': str(len(payload))}
+                    if request.host == winner:
+                        if not leading.wait(3):
+                            raise TimeoutError
+                        return stream
+                    read = stream.read
+
+                    def slowRead(size: int) -> bytes:
+                        if stream.tell():
+                            leading.set()
+                            release.wait(3)
+                        return read(size)
+
+                    stream.read = slowRead
+                    stream.close = closed.set
+                    return stream
+
+                target = Path(temp_dir) / wheel.filename
+                with (
+                    patch.object(bootstrap, 'alternateWheelUrls', return_value=[other]),
+                    patch.object(bootstrap, 'urlopen', side_effect=openMirror),
+                ):
+                    try:
+                        bootstrap.downloadWheelTo(wheel, target, name)
+                        self.assertFalse(closed.is_set())
+                        self.assertEqual(target.read_bytes(), payload)
+                        self.assertEqual(list(Path(temp_dir).rglob('*.part')), [])
+                    finally:
+                        release.set()
+                        self.assertTrue(closed.wait(3))
+                self.assertEqual(progress, [0, 25, 50, 75, 99, 100])
+
+    def test_all_invalid_mirrors_leave_existing_file_intact(self) -> None:
+        progress: list[int | None] = []
+        wheel = bootstrap.WheelFile(
+            'demo.whl', 'file:///demo.whl', '', '1', '', on_progress=progress.append
+        )
+        bad = BytesIO(b'PKtruncated')
+        bad.headers = {'Content-Length': '500'}
+        html = BytesIO(b'<html>error</html>')
+        html.headers = {}
+        with (
+            tempfile.TemporaryDirectory() as temp_dir,
+            patch.object(bootstrap, 'alternateWheelUrls', return_value=['file:///bad']),
+            patch.object(bootstrap, 'urlopen', side_effect=[bad, html]),
+        ):
+            target = Path(temp_dir) / wheel.filename
+            target.write_bytes(b'original')
+            with self.assertRaises(ValueError):
+                bootstrap.downloadWheelTo(wheel, target, 'demo')
+            self.assertEqual(target.read_bytes(), b'original')
+            self.assertEqual(list(Path(temp_dir).iterdir()), [target])
+            self.assertNotIn(100, progress)
+
     def test_locked_binaries_must_match_the_wheel(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             runtime = Path(temp_dir)
@@ -190,7 +310,14 @@ class BootstrapWheelTests(unittest.TestCase):
                 archive.writestr(
                     'demo-1.dist-info/METADATA', 'Requires-Dist: shiboken6==6.11.2\n'
                 )
-            wheel = bootstrap.WheelFile(source.name, source.as_uri(), '', '1', '')
+            wheel = bootstrap.WheelFile(
+                source.name,
+                source.as_uri(),
+                '',
+                '1',
+                '',
+                metadata_url=f'{source.as_uri()}.metadata',
+            )
             window = Mock()
             pipeline = bootstrap.WheelPipeline(
                 window,
@@ -202,11 +329,13 @@ class BootstrapWheelTests(unittest.TestCase):
             )
             with (
                 patch.object(bootstrap, 'DATA_DIR', root),
+                patch.object(bootstrap, 'fetchBytes') as metadata_request,
                 patch.object(pipeline.index, 'resolve', return_value=wheel),
                 patch.object(pipeline.index, 'resolveBest') as resolve_best,
             ):
                 self.assertEqual(pipeline.run(), [])
             resolve_best.assert_not_called()
+            metadata_request.assert_not_called()
             self.assertTrue((site / 'demo/data').is_file())
             updates = window.mwindow.updateSlot.call_args_list
             self.assertEqual({call.args[0] for call in updates}, {'demo'})
@@ -252,10 +381,20 @@ class BootstrapWheelTests(unittest.TestCase):
         good = BytesIO(payload)
         bad.headers = {}
         good.headers = {'Content-Length': str(len(payload))}
+        rejected = threading.Event()
+        bad.close = rejected.set
+
+        def openMirror(request: Request, timeout: float) -> BytesIO:
+            if request.full_url == 'file:///bad':
+                return bad
+            if not rejected.wait(3):
+                raise TimeoutError
+            return good
+
         with (
             tempfile.TemporaryDirectory() as temp_dir,
             patch.object(bootstrap, 'alternateWheelUrls', return_value=['file:///bad']),
-            patch.object(bootstrap, 'urlopen', side_effect=[bad, good]),
+            patch.object(bootstrap, 'urlopen', side_effect=openMirror),
         ):
             target = Path(temp_dir) / wheel.filename
             bootstrap.downloadWheelTo(wheel, target, 'demo')

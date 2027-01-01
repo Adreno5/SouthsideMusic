@@ -21,10 +21,11 @@ import zipfile
 import zlib
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
+from queue import SimpleQueue
 from typing import override
-from urllib.error import URLError
 from urllib.parse import urljoin
 from urllib.request import Request, urlopen
 
@@ -53,7 +54,6 @@ if __name__ == '__main__':
 from PySide6.QtGui import QResizeEvent
 from PySide6.QtWidgets import (
     QApplication,
-    QComboBox,
     QFrame,
     QGraphicsOpacityEffect,
     QHBoxLayout,
@@ -61,7 +61,6 @@ from PySide6.QtWidgets import (
     QLayout,
     QLayoutItem,
     QProgressBar,
-    QPushButton,
     QScrollArea,
     QSizePolicy,
     QVBoxLayout,
@@ -99,7 +98,6 @@ DOWNLOAD_EMIT_INTERVAL = 0.25
 PIP_RETRIES = '2'
 PIP_TIMEOUT = '20'
 HEARTBEAT_TICK_MS = 100
-MIRROR_LATENCY_TIMEOUT = 3
 FREE_THREADED_REQUIREMENT_NAMES = [
     'numpy',
     'scipy',
@@ -144,101 +142,6 @@ MAX_PARALLEL_RESOLVE = 12
 IMPORT_CHECK_ATTEMPTS = 3
 IMPORT_CHECK_RETRY_DELAY = 1.0
 IMPORT_CHECK_TIMEOUT = 120
-# Mirrors that may serve the artifact paths their index advertises. Aliyun and
-# Tencent answer those with 404, and Tsinghua/USTC answer many of them with 403,
-# so the host actually used is probed once per run.
-_ARTIFACT_CANDIDATES = (
-    'https://pypi.mirrors.ustc.edu.cn',
-    'https://pypi.tuna.tsinghua.edu.cn',
-    'https://repo.huaweicloud.com',
-    'https://mirrors.aliyun.com',
-    'https://mirrors.cloud.tencent.com',
-    'https://files.pythonhosted.org',
-)
-_ARTIFACT_PROBES = (
-    'https://pypi.org/packages/44/6f/'
-    '7120676b6d73228c96e17f1f794d8ab046fc910d781c8d151120c3f1569e/'
-    'toml-0.10.2-py2.py3-none-any.whl',
-    'https://pypi.org/packages/d1/d6/'
-    '3965ed04c63042e047cb6a3e6ed1a63a35087b6a609aa3a15ed8ac56c221/'
-    'colorama-0.4.6-py2.py3-none-any.whl',
-    'https://pypi.org/packages/a7/03/'
-    '921a3d3c75785aca9ebfbfcabfbc3a1be12e2ab5265deb026d55a5a3f83e/'
-    'tqdm-4.70.1-py3-none-any.whl',
-)
-_ARTIFACT_PROBED = [False]
-_WORKING_ARTIFACT_HOSTS: list[str] = []
-_DEAD_ARTIFACT_HOSTS: set[str] = set()
-_INDEX_HOST: list[str] = ['']
-_ARTIFACT_PROBE_LOCK = threading.Lock()
-
-
-def pickArtifactHost(timeout: float = 6.0) -> str:
-    """Find mirrors that actually serve wheels, once per run.
-
-    One probe file is not enough: some mirrors serve pure-python wheels but
-    answer others with 403, which used to send every download down the slow
-    fallback. Rank the hosts by how many sample wheels they return.
-    """
-    with _ARTIFACT_PROBE_LOCK:
-        if _WORKING_ARTIFACT_HOSTS:
-            return _WORKING_ARTIFACT_HOSTS[0]
-        _ARTIFACT_PROBED[0] = True
-        paths = [probe[probe.index('/packages/') :] for probe in _ARTIFACT_PROBES]
-
-        def probe(host: str, path: str) -> bool:
-            try:
-                request = Request(
-                    host + path,
-                    headers={'User-Agent': 'SouthsideMusic'},
-                )
-                with urlopen(request, timeout=timeout) as response:
-                    response.read(512)
-                return True
-            except (OSError, URLError) as e:
-                _logger.debug('artifact host %s failed on a probe: %s', host, e)
-                return False
-
-        host_by_future = {}
-        scores_by_host = {host: 0 for host in _ARTIFACT_CANDIDATES}
-        with ThreadPoolExecutor(
-            max_workers=min(24, len(_ARTIFACT_CANDIDATES) * len(paths))
-        ) as executor:
-            for host in _ARTIFACT_CANDIDATES:
-                for path in paths:
-                    host_by_future[executor.submit(probe, host, path)] = host
-            for future in as_completed(host_by_future):
-                if future.result():
-                    scores_by_host[host_by_future[future]] += 1
-
-        scores = sorted(
-            ((score, host) for host, score in scores_by_host.items() if score > 0),
-            reverse=True,
-        )
-        _WORKING_ARTIFACT_HOSTS.extend(host for _score, host in scores)
-        for host in _ARTIFACT_CANDIDATES:
-            if host not in _WORKING_ARTIFACT_HOSTS:
-                _DEAD_ARTIFACT_HOSTS.add(host)
-        if scores:
-            _logger.info(
-                'wheel downloads will use %s (%d sample wheels served)',
-                scores[0][1],
-                scores[0][0],
-            )
-        return _WORKING_ARTIFACT_HOSTS[0] if _WORKING_ARTIFACT_HOSTS else ''
-
-
-def warmArtifactHost() -> None:
-    """Probe the mirrors once, in the background, before the first download."""
-    with _ARTIFACT_PROBE_LOCK:
-        if _ARTIFACT_PROBED[0]:
-            return
-        _ARTIFACT_PROBED[0] = True
-    threading.Thread(
-        target=pickArtifactHost,
-        daemon=True,
-        name='southside-mirror-probe',
-    ).start()
 
 
 # Dependencies that ship with CPython and must never be fetched from an index.
@@ -348,15 +251,6 @@ MIRRORS: dict[str, str] = {
     'Tencent': 'https://mirrors.cloud.tencent.com/pypi/simple/',
     'USTC': 'https://pypi.mirrors.ustc.edu.cn/simple/',
     'Huawei': 'https://repo.huaweicloud.com/repository/pypi/simple/',
-}
-
-MIRROR_LABELS_ZH: dict[str, str] = {
-    'PyPI': 'PyPI 官方源',
-    'Tsinghua': '清华大学',
-    'Aliyun': '阿里云',
-    'Tencent': '腾讯云',
-    'USTC': '中国科技大学',
-    'Huawei': '华为云',
 }
 
 
@@ -549,123 +443,62 @@ class WheelIndex:
         self._tag_cache = tags
         return tags
 
-    def _fetchFiles(self, package: str) -> list[dict] | None:
+    def _fetchFiles(self, requirement: RequirementInfo) -> list[dict] | None:
+        package = normalizePackageName(requirement.name)
         key = f'{_indexCacheKey(self.mirror_url)}:{package}'
-        with self._cache_lock:
-            if key in self._session_files:
-                return self._session_files[key]
-            fetch_lock = self._fetch_locks.setdefault(key, threading.Lock())
 
+        def usable(files: list[dict]) -> bool:
+            return any(
+                self._matchesDistribution(entry['filename'], package)
+                and self._matchesVersion(entry['filename'], requirement.version)
+                and versionSpecifierAllows(
+                    requirement.specifier, _wheelVersion(entry['filename'])
+                )
+                for entry in files
+            )
+
+        def fetch(url: str, stop: threading.Event) -> list[dict]:
+            payload = fetchBytes(
+                url, SIMPLE_INDEX_ACCEPT, timeout=INDEX_TIMEOUT, stop=stop
+            )
+            if stop.is_set():
+                return []
+            try:
+                files = _parseSimpleJson(payload)
+            except ValueError:
+                files = _parseSimpleHtml(payload)
+            filtered = self._filterFiles(files)
+            if not usable(filtered):
+                raise ValueError(f'No compatible wheel for {package}')
+            for entry in filtered:
+                entry['url'] = _absoluteUrl(url, entry['url'])
+            return filtered
+
+        with self._cache_lock:
+            fetch_lock = self._fetch_locks.setdefault(key, threading.Lock())
         with fetch_lock:
             with self._cache_lock:
-                if key in self._session_files:
-                    return self._session_files[key]
-            files = self._fetchFilesUncached(package, key)
-            if files is not None:
-                with self._cache_lock:
-                    self._session_files[key] = files
-            return files
-
-    def _fetchFilesUncached(self, package: str, key: str) -> list[dict] | None:
-        payload = None
-        candidates = [
-            urljoin(self.mirror_url, f'{package}/'),
-            urljoin(canonicalSimpleUrl(self.mirror_url), f'{package}/'),
-        ]
-        for candidate in dict.fromkeys(candidates):
+                previous = self._session_files.get(key, [])
+            if usable(previous):
+                return previous
+            candidates = [urljoin(base, f'{package}/') for base in MIRRORS.values()]
             try:
-                payload = fetchBytes(
-                    candidate,
-                    SIMPLE_INDEX_ACCEPT,
-                    timeout=INDEX_TIMEOUT,
-                )
-                break
-            except Exception as e:
-                _logger.debug(
-                    'simple index miss for %s at %s: %s',
-                    package,
-                    candidate,
-                    e,
-                )
-        if payload is None:
-            return self._cachedFiles(key)
-        try:
-            files = _parseSimpleJson(payload)
-        except (ValueError, UnicodeDecodeError):
-            # A mirror may answer with HTML even when JSON was requested.
-            _logger.debug('simple index for %s is not JSON, using HTML', package)
-            files = _parseSimpleHtml(payload)
-        except Exception as e:
-            _logger.debug('simple index parse failed for %s: %s', package, e)
-            return self._cachedFiles(key)
-        if not files:
-            files = _parseSimpleHtml(payload)
-        files = [
-            dict(entry, url=_absoluteUrl(self.mirror_url, entry['url']))
-            for entry in files
-        ]
-        if not files:
-            return None
-        if not any(entry.get('metadata') for entry in files):
-            # An old-style simple index carries no PEP 658 metadata, which would
-            # force a full wheel download for every dependency read.
-            markers = self._canonicalMetadata(package)
-            for entry in files:
-                marker = markers.get(entry['filename'])
-                if marker is not None:
-                    entry['metadata'], entry['metadata_from'] = marker
-        # Big projects publish megabytes of index; cache only the wheels this
-        # interpreter could install so the file stays small and fast to read.
-        filtered = self._filterFiles(files)
-        with self._cache_lock:
-            cached = self._cachedFiles(key) or []
-            merged = {entry['filename']: entry for entry in cached}
-            for entry in filtered:
-                merged[entry['filename']] = entry
-            self._entries[key] = {
-                'files': list(merged.values()),
-                'time': time.time(),
-            }
-            self._writeCacheEntries(self._entries)
-        return filtered
-
-    def _canonicalMetadata(self, package: str) -> dict[str, tuple[str, str]]:
-        """PEP 658 markers from the canonical index, keyed by file name.
-
-        A mirror that publishes an old-style simple index advertises no
-        dist-info-metadata, so every wheel would have to be downloaded in full
-        before its dependencies are known. The canonical index publishes the
-        marker for the very same artifact.
-        """
-        base = canonicalSimpleUrl(self.mirror_url)
-        if base == self.mirror_url:
-            return {}
-        try:
-            payload = fetchBytes(
-                urljoin(base, f'{package}/'),
-                SIMPLE_INDEX_ACCEPT,
-                timeout=INDEX_TIMEOUT,
-            )
-        except Exception as e:
-            _logger.debug('canonical metadata index miss for %s: %s', package, e)
-            return {}
-        try:
-            entries = _parseSimpleJson(payload)
-        except (ValueError, UnicodeDecodeError):
-            entries = _parseSimpleHtml(payload)
-        except Exception as e:
-            _logger.debug('canonical index parse failed for %s: %s', package, e)
-            return {}
-        if not entries:
-            entries = _parseSimpleHtml(payload)
-        return {
-            entry['filename']: (
-                entry['metadata'],
-                _absoluteUrl(base, entry['url']).split('#', 1)[0],
-            )
-            for entry in entries
-            if entry.get('metadata')
-        }
+                filtered = _raceMirrors(candidates, fetch)
+            except Exception as error:
+                _logger.debug('index fetch failed for %s: %s', package, error)
+                return self._cachedFiles(key)
+            with self._cache_lock:
+                self._session_files[key] = filtered
+                cached = self._cachedFiles(key) or []
+                merged = {entry['filename']: entry for entry in cached}
+                for entry in filtered:
+                    merged[entry['filename']] = entry
+                self._entries[key] = {
+                    'files': list(merged.values()),
+                    'time': time.time(),
+                }
+                self._writeCacheEntries(self._entries)
+            return filtered
 
     def _filterFiles(self, files: list[dict]) -> list[dict]:
         """Keep only wheels this interpreter can install."""
@@ -723,24 +556,10 @@ class WheelIndex:
         )
 
     def resolve(self, requirement: RequirementInfo) -> WheelFile | None:
-        package = normalizePackageName(requirement.name)
-        files = self._fetchFiles(package)
+        files = self._fetchFiles(requirement)
         if files is None:
             return None
         return self._pick(files, requirement)
-
-    def wheelVersions(self, package: str) -> dict[str, str]:
-        """Map version -> file name for every wheel this interpreter can use."""
-        files = self._fetchFiles(package)
-        if files is None:
-            return {}
-        versions: dict[str, str] = {}
-        for entry in files:
-            filename = entry.get('filename') or ''
-            if not self._matchesDistribution(filename, package):
-                continue
-            versions.setdefault(_wheelVersion(filename), filename)
-        return versions
 
     def resolveBest(self, requirement: RequirementInfo) -> WheelFile | None:
         """Pick the newest wheel matching a version range, like a resolver."""
@@ -750,18 +569,21 @@ class WheelIndex:
             cached = self._resolve_cache.get(key)
         if cached is not None:
             return cached
-        versions = self.wheelVersions(package)
-        if not versions:
+        files = self._fetchFiles(requirement)
+        if not files:
             return None
         usable = [
             version
-            for version in versions
-            if versionSpecifierAllows(requirement.specifier, version)
+            for entry in files
+            if self._matchesDistribution(entry['filename'], package)
+            and versionSpecifierAllows(
+                requirement.specifier, version := _wheelVersion(entry['filename'])
+            )
         ]
         if not usable:
             return None
         best = max(usable, key=versionKey)
-        wheel = self.resolve(RequirementInfo(requirement.name, best))
+        wheel = self._pick(files, RequirementInfo(requirement.name, best))
         if wheel is not None:
             with self._resolve_lock:
                 self._resolve_cache[key] = wheel
@@ -783,25 +605,25 @@ class WheelIndex:
             return metadata
 
     def _fetchMetadata(self, wheel: WheelFile) -> bytes | None:
-        if wheel.metadata_url:
-            # PEP 658: a few kilobytes instead of the whole wheel.
-            try:
+        if wheel.path is None and wheel.metadata_url:
+
+            def fetch(url: str, stop: threading.Event) -> bytes:
                 payload = fetchBytes(
-                    wheel.metadata_url,
-                    'text/plain',
-                    timeout=INDEX_TIMEOUT,
+                    url, 'text/plain', timeout=INDEX_TIMEOUT, stop=stop
                 )
-                if not wheel.metadata_hash or _matchesHash(
+                if wheel.metadata_hash and not _matchesHash(
                     payload, wheel.metadata_hash
                 ):
-                    return payload
-                _logger.debug('metadata hash mismatch for %s', wheel.filename)
-            except Exception as e:
-                _logger.debug(
-                    'metadata fetch failed for %s: %s',
-                    wheel.filename,
-                    e,
-                )
+                    raise ValueError('Metadata hash mismatch')
+                if not payload.startswith(b'Metadata-Version:'):
+                    raise ValueError('Invalid wheel metadata')
+                return payload
+
+            urls = [wheel.metadata_url, *alternateWheelUrls(wheel.metadata_url)]
+            try:
+                return _raceMirrors(urls, fetch)
+            except Exception as error:
+                _logger.debug('metadata fetch failed for %s: %s', wheel.filename, error)
         return self._metadataFromWheel(wheel)
 
     def _metadataFromWheel(self, wheel: WheelFile) -> bytes | None:
@@ -1863,56 +1685,53 @@ def pipTimeoutSeconds() -> float:
         return 20.0
 
 
-def canonicalSimpleUrl(mirror_url: str) -> str:
-    """Fallback simple index for a mirror.
-
-    Mirrors sometimes reject their own artifact URLs or answer the index with
-    an error, so the canonical PyPI index is the reliable second try.
-    """
-    return 'https://pypi.org/simple/'
-
-
 def alternateWheelUrls(url: str) -> list[str]:
-    """Other hosts that may serve the same artifact path.
-
-    Several mirrors answer their own artifact URLs with 404 (Aliyun and Tencent
-    both do), so the same path is retried on mirrors that do serve artifacts.
-    """
-    stripped = url.split('#', 1)[0]
-    marker = '/packages/'
-    if marker not in stripped:
+    source = url.split('#', 1)[0]
+    _, marker, path = source.partition('/packages/')
+    if not marker:
         return []
-    path = stripped[stripped.index(marker) :]
-    # Start with proven hosts and the advertised source before unknown fallbacks.
-    dead = _DEAD_ARTIFACT_HOSTS
-    working = [host for host in _WORKING_ARTIFACT_HOSTS if host not in dead]
-    others = [
-        host
-        for host in _ARTIFACT_CANDIDATES
-        if host not in working and host not in dead
-    ]
-    alternates: list[str] = []
-    for host in working:
-        candidate = host + path
-        if candidate not in alternates:
-            alternates.append(candidate)
-    source_host = _hostOf(stripped)
-    known_hosts = {_hostOf(item) for item in alternates}
-    if source_host not in known_hosts and source_host not in dead:
-        alternates.append(stripped)
-    known_hosts = {_hostOf(item) for item in alternates}
-    for host in others:
-        candidate = host + path
-        if host not in known_hosts:
-            alternates.append(candidate)
-            known_hosts.add(host)
-    return alternates
+    urls = []
+    for name, base in MIRRORS.items():
+        if name == 'PyPI':
+            base = 'https://files.pythonhosted.org/'
+        else:
+            base = base.removesuffix('simple/')
+        if not source.startswith(base):
+            urls.append(base + 'packages/' + path)
+    return urls
+
+
+def _raceMirrors[T](urls: list[str], fetch: Callable[[str, threading.Event], T]) -> T:
+    if not urls:
+        raise ValueError('No mirror URLs')
+    stop = threading.Event()
+    results: SimpleQueue[T | Exception] = SimpleQueue()
+
+    def run(url: str) -> None:
+        try:
+            results.put(fetch(url, stop))
+        except Exception as error:
+            if not stop.is_set():
+                _logger.debug('fetch failed from %s: %s', url, error)
+                results.put(error)
+
+    try:
+        for url in urls:
+            threading.Thread(target=run, args=(url,), daemon=True).start()
+        for _ in urls:
+            result = results.get()
+            if not isinstance(result, Exception):
+                return result
+        raise result
+    finally:
+        stop.set()
 
 
 def fetchBytes(
     url: str,
     accept: str,
     timeout: float | None = None,
+    stop: threading.Event | None = None,
 ) -> bytes:
     """Fetch a URL, transparently undoing any gzip/deflate encoding.
 
@@ -1928,7 +1747,15 @@ def fetchBytes(
         },
     )
     with urlopen(request, timeout=timeout or pipTimeoutSeconds()) as response:
-        payload = response.read()
+        chunks = []
+        while stop is None or not stop.is_set():
+            chunk = response.read(64 * 1024)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        else:
+            return b''
+        payload = b''.join(chunks)
         encoding = (response.headers.get('Content-Encoding') or '').lower()
     if encoding == 'gzip':
         payload = gzip.decompress(payload)
@@ -1947,112 +1774,88 @@ def downloadWheelTo(
     lock: threading.Lock | None = None,
     current: dict[str, int] | None = None,
 ) -> None:
-    """Stream a wheel to disk, publishing the byte count as it arrives.
+    source = wheel.url.split('#', 1)[0]
+    candidates = list(dict.fromkeys([*alternateWheelUrls(source), source]))
+    progress: dict[str, tuple[int, int]] = {}
+    last_percent: int | None = -1
+    guard = threading.Lock()
+    handles = ExitStack()
 
-    Tries the canonical mirror list as well, because several mirrors refuse the
-    artifact URLs their own index advertises.
-    """
-    url = wheel.url
-    sha256 = wheel.sha256
-    on_progress = wheel.on_progress
-    host = _hostOf(url)
-    if host:
-        _INDEX_HOST[0] = host
-    candidates = alternateWheelUrls(url)
-    source_url = url.split('#', 1)[0]
-    if source_url not in candidates:
-        candidates.append(source_url)
-    last_error: Exception | None = None
-    attempted: list[str] = []
-    for candidate in candidates:
-        attempted.append(candidate)
-        temporary = target.with_suffix(target.suffix + '.part')
+    def report() -> None:
+        nonlocal last_percent
+        received, total = max(progress.values(), default=(0, 0))
+        if lock is not None and current is not None:
+            with lock:
+                current[package_name] = received
+        if not wheel.on_progress or not progress:
+            return
+        percent = min(99, received * 100 // total) if total else None
+        if percent != last_percent:
+            last_percent = percent
+            wheel.on_progress(percent)
+
+    def fetch(url: str, stop: threading.Event) -> Path:
+        temporary = Path(directory) / f'{candidates.index(url)}.part'
+        digest = hashlib.sha256() if wheel.sha256 else None
         received = 0
-        digest = hashlib.sha256() if sha256 else None
-        try:
-            request = Request(
-                candidate,
-                headers={'User-Agent': 'SouthsideMusic'},
-            )
-            with (
-                urlopen(request, timeout=pipTimeoutSeconds()) as response,
-                temporary.open('wb') as handle,
-            ):
-                length = response.headers.get('Content-Length', '')
-                total = (int(length) if length.isdigit() else 0) or wheel.size
-                percent = 0
-                if on_progress:
-                    on_progress(0 if total > 0 else None)
-                while True:
+        request = Request(url, headers={'User-Agent': 'SouthsideMusic'})
+        with urlopen(request, timeout=pipTimeoutSeconds()) as response:
+            length = response.headers.get('Content-Length', '')
+            total = (int(length) if length.isdigit() else 0) or wheel.size
+            if wheel.size and total != wheel.size:
+                raise ValueError('Unexpected wheel size')
+            with guard:
+                if stop.is_set():
+                    return temporary
+                handle = handles.enter_context(temporary.open('wb'))
+                progress[url] = (0, total)
+                report()
+            try:
+                while not stop.is_set():
                     block = response.read(64 * 1024)
                     if not block:
                         break
-                    handle.write(block)
+                    if not received and not block.startswith(b'PK'):
+                        raise ValueError('Invalid wheel header')
                     if digest is not None:
                         digest.update(block)
                     received += len(block)
-                    if lock is not None and current is not None:
-                        with lock:
-                            current[package_name] = received
-                    if on_progress and total > 0:
-                        progress = min(99, received * 100 // total)
-                        if progress != percent:
-                            percent = progress
-                            on_progress(percent)
-            temporary.replace(target)
-            candidate_host = _hostOf(candidate)
-            if not looksLikeWheel(target):
-                # A mirror answered the wheel URL with an HTML page.
-                target.unlink(missing_ok=True)
-                last_error = ValueError(
-                    f'{candidate_host} returned a non-wheel payload'
-                )
-                if candidate_host:
-                    _DEAD_ARTIFACT_HOSTS.add(candidate_host)
-                _logger.debug('non-wheel payload from %s', candidate)
-                continue
-            if digest is not None and digest.hexdigest().lower() != sha256.lower():
-                target.unlink(missing_ok=True)
-                last_error = ValueError(
-                    f'{candidate_host} returned a wheel with a bad hash'
-                )
-                if candidate_host:
-                    _DEAD_ARTIFACT_HOSTS.add(candidate_host)
-                continue
-            if candidate_host and candidate_host not in _WORKING_ARTIFACT_HOSTS:
-                _WORKING_ARTIFACT_HOSTS.insert(0, candidate_host)
-                _DEAD_ARTIFACT_HOSTS.discard(candidate_host)
-                if candidate_host != _hostOf(url):
-                    _logger.info(
-                        'downloading wheels through %s',
-                        candidate_host,
-                    )
-            if on_progress:
-                on_progress(100)
-            return
-        except Exception as e:
-            last_error = e
-            temporary.unlink(missing_ok=True)
-            if lock is not None and current is not None:
-                with lock:
-                    current[package_name] = 0
-            failed_host = _hostOf(candidate)
-            if failed_host:
-                _DEAD_ARTIFACT_HOSTS.add(failed_host)
-            _logger.debug('wheel fetch failed from %s: %s', candidate, e)
-    if last_error is not None:
-        _logger.warning(
-            'could not fetch %s from %d mirrors: %s',
-            package_name,
-            len(attempted),
-            last_error,
-        )
-        raise last_error
+                    with guard:
+                        if stop.is_set():
+                            return temporary
+                        handle.write(block)
+                        progress[url] = (received, total)
+                        report()
+                with guard:
+                    if stop.is_set():
+                        return temporary
+                    handle.close()
+                    if total and received != total:
+                        raise ValueError('Incomplete wheel')
+                    if not received:
+                        raise ValueError('Empty wheel')
+                    if digest is not None:
+                        if digest.hexdigest() != wheel.sha256.lower():
+                            raise ValueError('Wheel hash mismatch')
+                    elif not zipfile.is_zipfile(temporary):
+                        raise ValueError('Invalid wheel archive')
+            except Exception:
+                with guard:
+                    if not stop.is_set():
+                        progress.pop(url, None)
+                        report()
+                raise
+        return temporary
 
-
-def _hostOf(url: str) -> str:
-    match = re.match(r'(https?://[^/]+)', url)
-    return match.group(1) if match else ''
+    with tempfile.TemporaryDirectory(dir=target.parent) as directory:
+        try:
+            winner = _raceMirrors(candidates, fetch)
+        finally:
+            with guard:
+                handles.close()
+        winner.replace(target)
+    if wheel.on_progress:
+        wheel.on_progress(100)
 
 
 def parsePipProgress(line: str) -> tuple[int, int] | None:
@@ -2537,7 +2340,6 @@ class WheelPipeline:
             thread_name_prefix='southside-install',
         )
         self._lock = threading.Lock()
-        self._wheel_locks: dict[str, threading.Lock] = {}
         self._seen: set[str] = set()
         self._failed: dict[str, RequirementInfo] = {}
         self._tasks = 0
@@ -2651,26 +2453,15 @@ class WheelPipeline:
 
             wheel.on_progress = reportProgress
             self.window.updatePackageStage(label, 'queue', 'Waiting to download')
-        self._submit(
-            self.resolve_pool,
-            self._expandDependencies,
-            requirement,
-            wheel,
-            callback=self._dependenciesReady,
-            payload=requirement,
-        )
-        if wheel.path is not None:
-            self._submitInstall(requirement, wheel.path)
-        else:
             self._submitDownload(requirement, wheel)
+        else:
+            self._submitInstall(requirement, wheel)
 
     def _expandDependencies(
         self,
-        requirement: RequirementInfo,
         wheel: WheelFile,
     ) -> list[RequirementInfo]:
-        with self._wheelLock(wheel):
-            metadata = self.index.wheelMetadata(wheel)
+        metadata = self.index.wheelMetadata(wheel)
         if metadata is None:
             return []
         dependencies: list[RequirementInfo] = []
@@ -2720,30 +2511,17 @@ class WheelPipeline:
 
     def _downloadOne(self, requirement: RequirementInfo, wheel: WheelFile) -> Path:
         target = self.wheelhouse / wheel.filename
-        with self._wheelLock(wheel):
-            staged = wheel.staged_path
-            if staged is not None and staged.exists():
-                target.unlink(missing_ok=True)
-                shutil.move(str(staged), str(target))
-            elif (
-                target.exists()
-                and looksLikeWheel(target)
-                and (not wheel.sha256 or verifyWheelHash(target, wheel.sha256))
-            ):
-                pass
-            else:
-                target.unlink(missing_ok=True)
-                self.window.updatePackageStage(
-                    requirement.wheelLabel(self.python_exe), 'download', 'Downloading'
-                )
-                downloadWheelTo(wheel, target, requirement.name)
-            wheel.path = target
+        if looksLikeWheel(target) and verifyWheelHash(target, wheel.sha256):
+            return target
+        staged = wheel.staged_path or stagedWheelPath(wheel)
+        if looksLikeWheel(staged) and verifyWheelHash(staged, wheel.sha256):
+            staged.replace(target)
+            return target
+        self.window.updatePackageStage(
+            requirement.wheelLabel(self.python_exe), 'download', 'Downloading'
+        )
+        downloadWheelTo(wheel, target, requirement.name)
         return target
-
-    def _wheelLock(self, wheel: WheelFile) -> threading.Lock:
-        key = wheel.url or str(wheel.path or wheel.filename)
-        with self._lock:
-            return self._wheel_locks.setdefault(key, threading.Lock())
 
     def _downloaded(self, future: Future[object], payload: object | None) -> None:
         if not isinstance(payload, tuple) or len(payload) != 2:
@@ -2761,9 +2539,21 @@ class WheelPipeline:
         if not isinstance(path, Path):
             self._fail(requirement, 'Download returned an invalid path')
             return
-        self._submitInstall(requirement, path)
+        wheel.path = path
+        self._submitInstall(requirement, wheel)
 
-    def _submitInstall(self, requirement: RequirementInfo, path: Path) -> None:
+    def _submitInstall(self, requirement: RequirementInfo, wheel: WheelFile) -> None:
+        path = wheel.path
+        if path is None:
+            self._fail(requirement, 'Missing wheel path')
+            return
+        self._submit(
+            self.resolve_pool,
+            self._expandDependencies,
+            wheel,
+            callback=self._dependenciesReady,
+            payload=requirement,
+        )
         self.window.updatePackageStage(
             requirement.wheelLabel(self.python_exe), 'queue', 'Waiting to install'
         )
@@ -2807,9 +2597,7 @@ class WheelPipeline:
 
 
 class BootstrapWindow(QWidget):
-    latencyFinished = Signal(str, str, float)
     allDone = Signal()
-    mirrorChoiceRequested = Signal()
 
     task = Signal(object)
     progressChanged = Signal(int, str)
@@ -2845,14 +2633,9 @@ class BootstrapWindow(QWidget):
                     'Tips: Private roaming and similar songs are there for moments when search is empty.',
                     'Tips: Cache cleanup protects core data and prefers removing less-used files first.',
                 ],
-                'mirror': 'Using {mirror} mirror ({latency} ms). Installing dependencies...',
-                'mirror_auto': 'Automatic (lowest latency)',
-                'mirror_install': 'Install with this mirror',
-                'choosing_mirror': 'Pick a download mirror, then click the button.',
                 'checking_environment': 'Checking installed packages...',
                 'checking_runtime': 'Checking {runtime} package state...',
                 'checking_imports': 'Checking {runtime} imports...',
-                'checking': 'Environment check complete. Preparing dependencies from {mirror}...',
                 'starting': 'Dependencies installed. Starting SouthsideMusic...',
                 'download_stage': 'Downloading wheels...',
                 'reinstalling': 'Reinstalling {packages}...',
@@ -2903,14 +2686,9 @@ class BootstrapWindow(QWidget):
                     'Tips: 不知道听什么时，可以试试私人漫游和相似歌曲。',
                     'Tips: 缓存清理会保护核心数据，并优先回收较少使用的文件。',
                 ],
-                'mirror': '正在使用 {mirror} 镜像（{latency} 毫秒），开始安装依赖…',
-                'mirror_auto': '自动选择（延迟最低）',
-                'mirror_install': '使用此镜像安装',
-                'choosing_mirror': '请选择下载镜像，然后点击右侧按钮继续。',
                 'checking_environment': '正在检查已经安装的库…',
                 'checking_runtime': '正在检查 {runtime} 的库状态…',
                 'checking_imports': '正在检查 {runtime} 导入状态…',
-                'checking': '环境检查完成，正在从 {mirror} 准备依赖…',
                 'starting': '依赖安装完成，正在启动 SouthsideMusic…',
                 'download_stage': '正在下载 wheel…',
                 'reinstalling': '正在重新安装 {packages}…',
@@ -2969,23 +2747,9 @@ class BootstrapWindow(QWidget):
         _IS_CHINESE[0] = self._language == 'zh'
         self.mwindow = PipelineBoard(self._invokeOnGui, self)
         self.mwindow.hide()
-        self.mirror_choice = QWidget()
-        mirror_row = QHBoxLayout(self.mirror_choice)
-        mirror_row.setContentsMargins(0, 0, 0, 0)
-        labels = MIRROR_LABELS_ZH if self._language == 'zh' else {}
-        self.mirror_box = QComboBox()
-        self.mirror_box.addItem(self._text('mirror_auto'), '')
-        for name in MIRRORS:
-            self.mirror_box.addItem(labels.get(name, name), name)
-        self.mirror_button = QPushButton(self._text('mirror_install'))
-        self.mirror_button.clicked.connect(self._onMirrorPicked)
-        mirror_row.addWidget(self.mirror_box)
-        mirror_row.addWidget(self.mirror_button)
-        self.mirror_choice.hide()
         self._layout.addWidget(self.status_label)
         self._layout.addWidget(self.busy_bar)
         self._layout.addWidget(self.mwindow)
-        self._layout.addWidget(self.mirror_choice)
         self._layout.addWidget(self.elapsed_label)
         self._layout.addWidget(self.tip_label)
         self.setLayout(self._layout)
@@ -3009,7 +2773,6 @@ class BootstrapWindow(QWidget):
         self._install_stage_start = 10
         self._install_stage_end = 98
         self._check_started = False
-        self._active_mirror_url = ''
         self._heartbeat_started_at = time.perf_counter()
         self._heartbeat_last_second = -1
         self._heartbeat_stop = False
@@ -3021,15 +2784,10 @@ class BootstrapWindow(QWidget):
         self._ft_installed: list[RequirementInfo] | None = None
         self._ft_unsatisfied: list[RequirementInfo] | None = None
 
-        self.latency_test_threads = []
-        self.latency_testing = False
-        self.latency_lock = threading.Lock()
-        self.latencyFinished.connect(self.latencyTestFinished)
         self.progressChanged.connect(self.updateProgressUi)
         self.elapsedChanged.connect(self.elapsed_label.setText)
         self.invokeRequested.connect(self._runInvoke)
         self.startupFailed.connect(self.reportStartupFailure)
-        self.mirrorChoiceRequested.connect(self.showMirrorChoice)
 
         self.task.connect(self.doTask)
 
@@ -3063,8 +2821,6 @@ class BootstrapWindow(QWidget):
             muted = '#a0a0a0'
             track = '#393939'
             indicator = '#a0a0a0'
-            input_color = '#2d2d2d'
-            hover = '#383838'
             error_background = '#3c2d2d'
             error_color = '#e2adad'
         else:
@@ -3076,8 +2832,6 @@ class BootstrapWindow(QWidget):
             muted = '#777777'
             track = '#e9e9e9'
             indicator = '#999999'
-            input_color = '#ffffff'
-            hover = '#eeeeee'
             error_background = '#f8e8e8'
             error_color = '#975050'
         self.setStyleSheet(
@@ -3111,13 +2865,6 @@ class BootstrapWindow(QWidget):
             'border-radius: 1px; }'
             f'QProgressBar#wheelProgress::chunk {{ background: {muted}; '
             'border-radius: 1px; }'
-            f'QComboBox, QPushButton {{ background: {input_color}; '
-            f'color: {text_color}; border: 1px solid {border}; '
-            'border-radius: 4px; min-height: 26px; padding: 0 8px; }'
-            f'QPushButton:hover, QComboBox:hover {{ background: {hover}; }}'
-            f'QComboBox QAbstractItemView {{ background: {input_color}; '
-            f'color: {text_color}; selection-background-color: {hover}; '
-            f'border: 1px solid {border}; }}'
         )
 
     def _scheduleTipHold(self) -> None:
@@ -3177,68 +2924,14 @@ class BootstrapWindow(QWidget):
         self.mwindow.movePackage(package, stage, detail)
         self.updateStatusText(f'{package}: {detail}' if detail else package)
 
-    def latencyTestFinished(self, mirror_name: str, mirror_url: str, latency: float):
-        _logger.info(f'latency test finished: {mirror_name} {mirror_url} {latency}s')
-
-        # Probe the artifact mirrors now, while the package checks run.
-        warmArtifactHost()
-
-        self.progressChanged.emit(
-            10,
-            self._text('checking', mirror=mirror_name),
-        )
-        threading.Thread(
-            target=self.installRequirements, args=(mirror_name, mirror_url, latency)
-        ).start()
-
-    def showMirrorChoice(self) -> None:
+    def installRequirements(self) -> None:
         packages = [requirement.name for requirement in self._gil_unsatisfied or []]
         packages.extend(
             requirement.wheelLabel(FREE_THREADED_PYTHON_EXE)
             for requirement in self._ft_unsatisfied or []
         )
-        self._showPipeline(list(dict.fromkeys(packages)))
-        self.updateStatusText(self._text('choosing_mirror'))
-        self.mirror_choice.show()
-        self.mwindow.requestWindowResize()
-
-    def _onMirrorPicked(self) -> None:
-        self.mirror_button.setEnabled(False)
-        self.mirror_choice.hide()
-        self.mwindow.requestWindowResize()
-        mirror_name = self.mirror_box.currentData()
-        if not mirror_name:
-            self.startLatencyRace()
-            return
-        self.useMirror(str(mirror_name), MIRRORS[str(mirror_name)])
-
-    def useMirror(self, mirror_name: str, mirror_url: str) -> None:
-        warmArtifactHost()
-        self.progressChanged.emit(10, self._text('checking', mirror=mirror_name))
-        threading.Thread(
-            target=self.installRequirements, args=(mirror_name, mirror_url, 0.0)
-        ).start()
-
-    def startLatencyRace(self) -> None:
-        for mirror_name, mirror_url in MIRRORS.items():
-            thread = threading.Thread(
-                target=self.testLatency, args=(mirror_name, mirror_url)
-            )
-            thread.daemon = True
-            self.latency_test_threads.append(thread)
-        self.latency_testing = True
-        for thread in self.latency_test_threads:
-            thread.start()
-        threading.Thread(target=self.finishLatencyFallback, daemon=True).start()
-
-    def installRequirements(
-        self, mirror_name: str, mirror_url: str, latency: float
-    ) -> None:
-        self._active_mirror_url = mirror_url
-        if latency > 0:
-            self.updateStatusText(
-                self._text('mirror', mirror=mirror_name, latency=int(latency * 1000))
-            )
+        self.resetPipeline(list(dict.fromkeys(packages)))
+        mirror_url = MIRRORS['PyPI']
         self.beginPhase('download')
         gil_requirements = getRequirements()
         runtime_results: list[bool] = []
@@ -3506,7 +3199,7 @@ class BootstrapWindow(QWidget):
             _logger.warning('uninstall before reinstall returned %d', code)
         returncode = self.runFastPipInstall(
             python_exe,
-            self._active_mirror_url or MIRRORS['PyPI'],
+            MIRRORS['PyPI'],
             requirements,
             [getRequirementSpec(requirement) for requirement in requirements],
             env=env,
@@ -4176,7 +3869,6 @@ class BootstrapWindow(QWidget):
         self.updateStatusText(self._text('resolving_wheels', count=len(requirements)))
         self.beginPhase('resolve')
         self.startElapsedTicker()
-        warmArtifactHost()
 
         resolved, failed = self.collectWheelClosure(index, requirements, wheelhouse)
         self.endPhase()
@@ -4856,50 +4548,19 @@ class BootstrapWindow(QWidget):
     def updateStatus(self, package_name: str, status: str) -> None:
         self.updateStatusText(f'{package_name}: {status}')
 
-    def testLatency(self, mirror_name: str, mirror_url: str):
-        _logger.debug('testing latency of %s: %s', mirror_name, mirror_url)
-        request = Request(mirror_url)
-        start_time = time.perf_counter()
-        try:
-            with urlopen(request, timeout=MIRROR_LATENCY_TIMEOUT) as response:
-                if response.status != 200:
-                    return
-                end_time = time.perf_counter()
-                latency = end_time - start_time
-                with self.latency_lock:
-                    if not self.latency_testing:
-                        return
-                    self.latency_testing = False
-                self.latencyFinished.emit(mirror_name, mirror_url, latency)
-        except Exception:
-            return
-
-    def finishLatencyFallback(self) -> None:
-        deadline = time.perf_counter() + MIRROR_LATENCY_TIMEOUT + 1
-        for thread in self.latency_test_threads:
-            remaining = max(0, deadline - time.perf_counter())
-            thread.join(timeout=remaining)
-        with self.latency_lock:
-            if not self.latency_testing:
-                return
-            self.latency_testing = False
-        self.latencyFinished.emit(
-            'PyPI', MIRRORS['PyPI'], float(MIRROR_LATENCY_TIMEOUT)
-        )
-
-    def startTestLatency(self) -> None:
+    def startCheck(self) -> None:
         if self._check_started:
             return
         self._check_started = True
         self.beginPhase('audit')
         self.startElapsedTicker()
         threading.Thread(
-            target=self._startTestLatency,
+            target=self._checkRequirements,
             daemon=True,
             name='southside-bootstrap-check',
         ).start()
 
-    def _startTestLatency(self) -> None:
+    def _checkRequirements(self) -> None:
         self.progressChanged.emit(
             5,
             self._text('checking_runtime', runtime='GIL Python'),
@@ -4986,7 +4647,7 @@ class BootstrapWindow(QWidget):
         self._download_active.clear()
         self._download_speed.clear()
 
-        self.mirrorChoiceRequested.emit()
+        self.installRequirements()
 
 
 if __name__ == '__main__':
@@ -4994,7 +4655,7 @@ if __name__ == '__main__':
     app = QApplication([])
     bwindow = BootstrapWindow()
     bwindow.allDone.connect(runMain)
-    QTimer.singleShot(0, bwindow.startTestLatency)
+    QTimer.singleShot(0, bwindow.startCheck)
     app.exec()
     for name in ('stdout', '__stdout__', 'stderr', '__stderr__'):
         stream = getattr(sys, name, None)

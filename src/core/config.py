@@ -111,6 +111,10 @@ class Config:
     beat_this_model: str = 'auto'
     beat_effect_bg_flash_enabled: bool = True
     beat_effect_bg_flash_intensity: float = 0.4
+    beat_effect_wave_enabled: bool = True
+    beat_effect_wave_intensity: float = 0.65
+    beat_effect_wave_bounce: float = 0.2
+    beat_effect_wave_stiffness: float = 1.0
 
     whisper_enabled: bool = False
     whisper_model: str = 'auto'
@@ -446,24 +450,23 @@ def _applyConfigJsonObject(data: dict[str, Any]) -> None:
         data.pop('language', None)
     if not isinstance(data.get('ui_font_family'), str):
         data['ui_font_family'] = ''
-    data['beat_effect_bg_flash_enabled'] = bool(
-        data.get(
-            'beat_effect_bg_flash_enabled',
-            Config.beat_effect_bg_flash_enabled,
-        )
-    )
-    try:
-        flash_intensity = float(
-            data.get(
-                'beat_effect_bg_flash_intensity',
-                Config.beat_effect_bg_flash_intensity,
-            )
-        )
-    except (TypeError, ValueError):
-        flash_intensity = Config.beat_effect_bg_flash_intensity
-    if not math.isfinite(flash_intensity):
-        flash_intensity = Config.beat_effect_bg_flash_intensity
-    data['beat_effect_bg_flash_intensity'] = max(0.0, min(1.0, flash_intensity))
+    for effect in ('beat_effect_bg_flash', 'beat_effect_wave'):
+        enabled = f'{effect}_enabled'
+        data[enabled] = bool(data.get(enabled, getattr(Config, enabled)))
+    for key, low, high in (
+        ('beat_effect_bg_flash_intensity', 0.0, 1.0),
+        ('beat_effect_wave_intensity', 0.0, 1.0),
+        ('beat_effect_wave_bounce', 0.0, 1.0),
+        ('beat_effect_wave_stiffness', 0.25, 2.0),
+    ):
+        default = getattr(Config, key)
+        try:
+            strength = float(data.get(key, default))
+        except (TypeError, ValueError):
+            strength = default
+        if not math.isfinite(strength):
+            strength = default
+        data[key] = max(low, min(high, strength))
 
     if 'setting_section_expanded' in data:
         section_expanded = data.get('setting_section_expanded')

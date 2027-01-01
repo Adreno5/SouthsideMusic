@@ -7,7 +7,7 @@ from bisect import bisect_left, bisect_right
 from typing import cast, override
 
 import numpy as np
-from PySide6.QtCore import QEvent, QRectF
+from PySide6.QtCore import QEvent, QPointF, QRectF
 from PySide6.QtGui import (
     QColor,
     QEnterEvent,
@@ -15,7 +15,9 @@ from PySide6.QtGui import (
     QLinearGradient,
     QMouseEvent,
     QPainter,
+    QPainterPath,
     QPen,
+    QTransform,
     Qt,
     QWheelEvent,
 )
@@ -23,7 +25,13 @@ from PySide6.QtOpenGLWidgets import QOpenGLWidget
 
 from core import theme
 from core.app_context import AppContext
-from core.beat_effects import backgroundFlashAmount, flashWhite
+from core.beat_effects import (
+    BeatWave,
+    backgroundFlashAmount,
+    beatSpringDuration,
+    beatWaveTransform,
+    flashWhite,
+)
 from core.color import mixColor
 from core.downloader import asyncTask
 from core.lyrics import LyricInfo, LyricTrack, YRCLyricInfo
@@ -121,6 +129,8 @@ class LyricsViewer(QOpenGLWidget):
         self._view_top_offset = 0.0
         self._view_total_height = 0.0
         self._shown_lines: list[int] = []
+        self.beat_waves: dict[float, BeatWave] = {}
+        self._line_transforms: dict[int, QTransform] = {}
         self._line_alphas: dict[int, EaseOutTimer] = {}
         self._layout_key: tuple[object, ...] = ()
         self._line_base_offsets = np.empty(0)
@@ -718,6 +728,20 @@ class LyricsViewer(QOpenGLWidget):
             self._text_width_map[text] = width
         return width
 
+    def _wordMetrics(
+        self, line: YRCLyricInfo
+    ) -> tuple[list[float], list[float], list[float]]:
+        cached = self._yrc_width_cache.get(id(line))
+        if cached is None:
+            starts = [ch.start for ch in line.chars]
+            widths = [self._textWidth(ch.char) for ch in line.chars]
+            cumulative = [0.0]
+            for width in widths:
+                cumulative.append(cumulative[-1] + width)
+            cached = (starts, widths, cumulative)
+            self._yrc_width_cache[id(line)] = cached
+        return cached
+
     def _yrcClipPayload(
         self,
         line: LyricInfo | YRCLyricInfo,
@@ -739,19 +763,7 @@ class LyricsViewer(QOpenGLWidget):
             ratio = max(0.0, min(1.0, (position - line.time) / line.duration))
             return ratio, total_width * ratio
 
-        cached = self._yrc_width_cache.get(id(line))
-        if cached is None:
-            starts: list[float] = []
-            widths: list[float] = []
-            cumulative = [0.0]
-            for ch in line.chars:
-                starts.append(ch.start)
-                width = self._textWidth(ch.char)
-                widths.append(width)
-                cumulative.append(cumulative[-1] + width)
-            cached = (starts, widths, cumulative)
-            self._yrc_width_cache[id(line)] = cached
-        starts, widths, cumulative = cached
+        starts, widths, cumulative = self._wordMetrics(line)
         index = max(0, bisect_right(starts, position) - 1)
         while index > 0 and starts[index - 1] == starts[index]:
             index -= 1
@@ -938,6 +950,42 @@ class LyricsViewer(QOpenGLWidget):
         finally:
             painter.end()
 
+    def setBeatWaves(self, beats: dict[float, tuple[float, float]]) -> None:
+        for beat_time in self.beat_waves.keys() - beats.keys():
+            del self.beat_waves[beat_time]
+        for beat_time, (age, strength) in beats.items():
+            wave = self.beat_waves.get(beat_time)
+            if wave is not None:
+                wave.age = age
+                wave.strength = strength
+                continue
+            position = (
+                self.ctx.lyrics_manager.timelinePosition(beat_time)
+                if self._usesHandoff()
+                else beat_time
+            )
+            lines, index, _ = self._lyricsForPosition(position)
+            x = self.x_pad
+            baseline = self._currentLineBaseline()
+            word = None
+            if index in self._shown_lines and index < len(lines):
+                baseline = self._view_top_offset + self._view_y_offsets[index]
+                line = lines[index]
+                if isinstance(line, YRCLyricInfo) and line.chars:
+                    starts, widths, offsets = self._wordMetrics(line)
+                    token = bisect_right(starts, position) - 1
+                    if token >= 0:
+                        ch = line.chars[token]
+                        if position < ch.start + ch.duration and ch.char.strip():
+                            word = (index, token)
+                            x += (
+                                self.draw_x_offset
+                                + offsets[token]
+                                + widths[token] * 0.5
+                            )
+            y = baseline - self.metri.ascent() + self.font_height * 0.5
+            self.beat_waves[beat_time] = BeatWave(age, strength, QPointF(x, y), word)
+
     def _lineIndexAt(self, y: float) -> int:
         local_y = y - self._view_top_offset + self.metri.ascent() + 3
         offsets = self._view_y_offsets
@@ -950,7 +998,60 @@ class LyricsViewer(QOpenGLWidget):
             return -1
         return index
 
+    def _drawLyricText(
+        self,
+        painter: QPainter,
+        render_line: dict[str, object],
+        text_x: float,
+        y: float,
+        color: QColor,
+    ) -> None:
+        content = cast(str, render_line['text'])
+        if render_line['has_yrc']:
+            base_color = self._payloadColor(
+                cast(dict[str, int], render_line['yrc_base_color'])
+            )
+            painter.setPen(base_color)
+            painter.drawText(toQtInt(text_x), toQtInt(y), content)
+
+            yrc_current_ratio = cast(float, render_line['yrc_clip_ratio'])
+            clip_w = cast(float, render_line['yrc_clip_width'])
+            if clip_w > 0:
+                clip_y = (
+                    cast(float, render_line['top_y_from_center']) + self.height() * 0.5
+                )
+                clip_h = cast(float, render_line['bottom_y_from_center']) - cast(
+                    float, render_line['top_y_from_center']
+                )
+                painter.save()
+                if self.ctx.debugging and 0.0 < yrc_current_ratio < 1.0:
+                    painter.setPen(QPen(QColor(120, 0, 255), 1))
+                    _x = toQtInt(text_x + clip_w)
+                    painter.drawLine(_x, clip_y, _x, clip_y + clip_h)
+                    painter.setFont(self.db_ft)
+                    painter.drawText(
+                        _x + 5,
+                        clip_y,
+                        f'YRC Clip Progress: {yrc_current_ratio:.3f}',
+                    )
+                    painter.setFont(self.ft)
+                painter.setClipRect(
+                    QRectF(text_x, clip_y, clip_w, clip_h),
+                    Qt.ClipOperation.IntersectClip,
+                )
+                painter.setPen(color)
+                painter.drawText(toQtInt(text_x), toQtInt(y), content)
+                painter.restore()
+        else:
+            painter.setPen(color)
+            painter.drawText(
+                toQtInt(text_x),
+                toQtInt(y),
+                content,
+            )
+
     def _paintLyrics(self, painter: QPainter) -> None:
+        self._line_transforms.clear()
         if not self.isVisible():
             return
 
@@ -977,6 +1078,37 @@ class LyricsViewer(QOpenGLWidget):
             color = self._payloadColor(
                 cast(dict[str, int], render_line['primary_color'])
             )
+            translation_text = cast(str, render_line['translation'])
+            translation_color = self._payloadColor(
+                cast(dict[str, int], render_line['translation_color'])
+            )
+            timed = isinstance(line, YRCLyricInfo) and bool(line.chars)
+            if self.beat_waves and not (timed and i == self._view_current_index):
+                width = self._textWidth(line.content.strip())
+                height = self.font_height
+                if translation_text and translation_color.alpha() > 0:
+                    width = max(width, self.tmetri.horizontalAdvance(translation_text))
+                    height += self.theight + 2
+                width = min(self._xScrollClipWidth(), width)
+                pivot = QPointF(
+                    text_x + width * 0.5,
+                    y - self.metri.ascent() + height * 0.5,
+                )
+                transform = beatWaveTransform(
+                    (
+                        wave
+                        for wave in self.beat_waves.values()
+                        if wave.word is None or wave.word[0] != i
+                    ),
+                    QPointF(),
+                    pivot,
+                    width,
+                    height,
+                )
+                if not transform.isIdentity():
+                    self._line_transforms[i] = transform
+                    painter.save()
+                    painter.setWorldTransform(transform, True)
 
             if self.ctx.debugging:
                 painter.setPen(QPen(QColor(255, 0, 0), 1))
@@ -985,50 +1117,47 @@ class LyricsViewer(QOpenGLWidget):
                 painter.drawText(10, toQtInt(y + 15), f'Baseline {toQtInt(y)}')
                 painter.setFont(self.ft)
 
-            content = line.content.strip()
-            if render_line['has_yrc']:
-                base_color = self._payloadColor(
-                    cast(dict[str, int], render_line['yrc_base_color'])
-                )
-                painter.setPen(base_color)
-                painter.drawText(toQtInt(text_x), toQtInt(y), content)
-
-                yrc_current_ratio = cast(float, render_line['yrc_clip_ratio'])
-                clip_w = cast(float, render_line['yrc_clip_width'])
-                if clip_w > 0:
-                    clip_y = (
-                        cast(float, render_line['top_y_from_center'])
-                        + self.height() * 0.5
+            moving: dict[int, list[BeatWave]] = {}
+            if timed:
+                for wave in self.beat_waves.values():
+                    if (
+                        wave.word is not None
+                        and wave.word[0] == i
+                        and wave.age < beatSpringDuration() + 0.15
+                    ):
+                        moving.setdefault(wave.word[1], []).append(wave)
+            if moving and isinstance(line, YRCLyricInfo):
+                _, widths, offsets = self._wordMetrics(line)
+                static = QPainterPath()
+                static.addRect(QRectF(self.rect()).adjusted(-20, -20, 20, 20))
+                for token, pulses in moving.items():
+                    if token >= len(widths):
+                        continue
+                    left = text_x + offsets[token]
+                    top = y - self.metri.ascent()
+                    rect = QRectF(left, top - 3, widths[token], self.font_height + 6)
+                    pivot = rect.center()
+                    motion = beatWaveTransform(
+                        pulses,
+                        pivot - pulses[0].origin + QPointF(-6, self.font_height),
+                        pivot,
+                        rect.width(),
+                        self.font_height,
                     )
-                    clip_h = cast(float, render_line['bottom_y_from_center']) - cast(
-                        float, render_line['top_y_from_center']
-                    )
+                    if motion.isIdentity() or not rect.intersects(QRectF(self.rect())):
+                        continue
+                    static.addRect(rect)
                     painter.save()
-                    if self.ctx.debugging and 0.0 < yrc_current_ratio < 1.0:
-                        painter.setPen(QPen(QColor(120, 0, 255), 1))
-                        _x = toQtInt(text_x + clip_w)
-                        painter.drawLine(_x, clip_y, _x, clip_y + clip_h)
-                        painter.setFont(self.db_ft)
-                        painter.drawText(
-                            _x + 5,
-                            clip_y,
-                            f'YRC Clip Progress: {yrc_current_ratio:.3f}',
-                        )
-                        painter.setFont(self.ft)
-                    painter.setClipRect(
-                        QRectF(text_x, clip_y, clip_w, clip_h),
-                        Qt.ClipOperation.IntersectClip,
-                    )
-                    painter.setPen(color)
-                    painter.drawText(toQtInt(text_x), toQtInt(y), content)
+                    painter.setWorldTransform(motion, True)
+                    painter.setClipRect(rect, Qt.ClipOperation.IntersectClip)
+                    self._drawLyricText(painter, render_line, text_x, y, color)
                     painter.restore()
+                painter.save()
+                painter.setClipPath(static, Qt.ClipOperation.IntersectClip)
+                self._drawLyricText(painter, render_line, text_x, y, color)
+                painter.restore()
             else:
-                painter.setPen(color)
-                painter.drawText(
-                    toQtInt(text_x),
-                    toQtInt(y),
-                    content,
-                )
+                self._drawLyricText(painter, render_line, text_x, y, color)
 
             if self.ctx.debugging:
                 center = self.height() // 2
@@ -1053,10 +1182,6 @@ class LyricsViewer(QOpenGLWidget):
                 painter.drawLine(self.width() - 400, delta_, self.width() - 200, delta_)
                 painter.drawText(self.width() - 400, delta_ + 15, 'Acceleration')
 
-            translation_text = cast(str, render_line['translation'])
-            translation_color = self._payloadColor(
-                cast(dict[str, int], render_line['translation_color'])
-            )
             if translation_text and translation_color.alpha() > 0:
                 translation_y = (
                     cast(float, render_line['translation_baseline_y_from_center'])
@@ -1070,6 +1195,8 @@ class LyricsViewer(QOpenGLWidget):
                     translation_text,
                 )
                 painter.setFont(self.ft)
+            if i in self._line_transforms:
+                painter.restore()
 
         painter.restore()
 
@@ -1094,6 +1221,11 @@ class LyricsViewer(QOpenGLWidget):
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         index = self._lineIndexAt(event.position().y())
+        for i, transform in self._line_transforms.items():
+            point = transform.inverted()[0].map(event.position())
+            if self._lineIndexAt(point.y()) == i:
+                index = i
+                break
         if index >= 0 and event.button() == Qt.MouseButton.LeftButton:
             line = self._view_lines[index]
             if self._usesHandoff():

@@ -5,10 +5,16 @@ import logging
 
 import os
 import traceback
+from typing import override
 
 from core import theme
 from core.app_context import AppContext
-from core.beat_effects import backgroundFlashAmount, flashWhite
+from core.beat_effects import (
+    backgroundFlashAmount,
+    beatWaves,
+    beatWaveTransform,
+    flashWhite,
+)
 from core.color import mixColor
 from core.config import cfg
 from core.config import scheduleConfigSave
@@ -26,12 +32,13 @@ from core.models import MUSIC_DATA_DIR
 from core.models import SongStorable
 from core.theme import isDark
 from core.playing_manager import PlayMode
-from PySide6.QtCore import QRect, QSignalBlocker
+from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSignalBlocker
 from PySide6.QtGui import QCursor, QMouseEvent, QPaintEvent, QPainter, QResizeEvent, Qt
 from PySide6.QtWidgets import (
     QColorDialog,
     QFileDialog,
     QFormLayout,
+    QGraphicsEffect,
     QHBoxLayout,
     QLabel,
     QSizePolicy,
@@ -42,7 +49,7 @@ from PySide6.QtWidgets import (
 )
 from core.i18n import tr
 from services.events import Events, event_bus
-from PySide6.QtGui import QColor, QImage, QPixmap
+from PySide6.QtGui import QColor, QImage, QPixmap, QTransform
 from qfluentwidgets import (
     CaptionLabel,
     CardWidget,
@@ -59,7 +66,6 @@ from qfluentwidgets import (
 )
 from views.error_popup import ErrorPopupWindow
 from views.lyrics_viewer import LyricsViewer
-from views.image_label import SImageLabel
 from views.quality_dialog import QualityDialog
 from views.scroll_label import ScrollingLabel, ScrollingTitleLabel
 from views.song_card import DummyCard
@@ -383,6 +389,31 @@ class LyricVideoExportProgressDialog(MessageBoxBase):
         self.yesButton.setEnabled(True)
 
 
+class _BeatWaveEffect(QGraphicsEffect):
+    def __init__(self, widget: QWidget) -> None:
+        super().__init__(widget)
+        self.transform = QTransform()
+        self.setEnabled(False)
+
+    @override
+    def boundingRectFor(self, rect: QRectF) -> QRectF:
+        return rect.adjusted(-20, -20, 20, 20)
+
+    @override
+    def draw(self, painter: QPainter) -> None:
+        offset = QPoint()
+        pixmap = self.sourcePixmap(
+            Qt.CoordinateSystem.LogicalCoordinates,
+            offset,
+            QGraphicsEffect.PixmapPadMode.NoPad,
+        )
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        painter.setWorldTransform(self.transform, True)
+        painter.drawPixmap(offset, pixmap)
+        painter.restore()
+
+
 class PlayingPage(QWidget):
     def __init__(
         self,
@@ -418,7 +449,7 @@ class PlayingPage(QWidget):
         topleft_layout = QVBoxLayout()
         topleft_widget = QWidget()
         topleft_widget.setLayout(topleft_layout)
-        self.img_label = SImageLabel()
+        self.img_label = QLabel()
         self.img_label.hide()
         self.img_label.setFixedSize(200, 200)
         self.ring = IndeterminateProgressRing()
@@ -485,6 +516,21 @@ class PlayingPage(QWidget):
         self.quality_button.setFixedSize(32, 32)
         bindIcon(self.quality_button, 'quality')
         self.quality_button.clicked.connect(self.viewQualityDialog)
+
+        self._wave_effects = {}
+        for widget in (
+            self.img_label,
+            self.title_label,
+            self.artists_label,
+            self.translation_button,
+            self.lyric_video_export_button,
+            self.lyric_editor_button,
+            self.comments_button,
+            self.quality_button,
+        ):
+            effect = _BeatWaveEffect(widget)
+            widget.setGraphicsEffect(effect)
+            self._wave_effects[widget] = effect
 
         self.buttons_expand = EaseInOutTimer(0.3, 3)
         self.buttons_expand.target_value = 0
@@ -567,6 +613,30 @@ class PlayingPage(QWidget):
         )
         if self.buttons_expand.is_animating:
             self.updateButtonPositions()
+        waves = {} if self.viewer.selecting else beatWaves(self.ctx)
+        if waves or self.viewer.beat_waves:
+            self.viewer.setBeatWaves(waves)
+            offset = self.viewer.mapTo(self, QPointF())
+            for widget, effect in self._wave_effects.items():
+                if (
+                    not waves
+                    or not widget.isVisible()
+                    or widget.x() + widget.width() <= 0
+                ):
+                    effect.setEnabled(False)
+                    continue
+                effect.transform = beatWaveTransform(
+                    self.viewer.beat_waves.values(),
+                    widget.mapFrom(self, offset),
+                    QPointF(widget.width() * 0.5, widget.height() * 0.5),
+                    widget.width(),
+                    widget.height(),
+                )
+                effect.setEnabled(not effect.transform.isIdentity())
+                if effect.isEnabled():
+                    effect.update()
+            if not waves:
+                self.viewer.update()
         flash = backgroundFlashAmount(self.ctx)
         if flash > 0.0 or self._last_beat_flash > 0.0:
             self._last_beat_flash = flash
@@ -904,6 +974,9 @@ class PlayingPage(QWidget):
         painter.end()
 
     def _onPlaybackSongLoading(self, song: SongStorable) -> None:
+        self.viewer.beat_waves.clear()
+        for effect in self._wave_effects.values():
+            effect.setEnabled(False)
         for label in self.findChildren(QLabel):
             label.setWordWrap(True)
 

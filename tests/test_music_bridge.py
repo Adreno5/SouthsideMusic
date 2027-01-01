@@ -30,6 +30,7 @@ class ViewerFixture:
     _renderLinePayload = LyricsViewer._renderLinePayload
     lyricLayoutPayload = LyricsViewer.lyricLayoutPayload
     _paintLyrics = LyricsViewer._paintLyrics
+    _drawLyricText = LyricsViewer._drawLyricText
 
     def __init__(self, line: LyricInfo | YRCLyricInfo) -> None:
         self.ctx = SimpleNamespace(debugging=False)
@@ -49,6 +50,8 @@ class ViewerFixture:
         self._view_top_offset = 140.4
         self._view_y_offsets = [0.0]
         self._line_alphas: dict[int, object] = {}
+        self.beat_waves: dict[float, object] = {}
+        self._line_transforms: dict[int, object] = {}
         self._shown_lines = [0]
         self.x_pad = 12.0
         self.draw_x_offset = -7.0

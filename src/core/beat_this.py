@@ -101,19 +101,6 @@ VISUAL_INTENSITY_BASELINE = 0.12
 VISUAL_INTENSITY_TIME_SHIFT = -0.02
 
 
-def _eventPeak(event: BeatEvent) -> float:
-    noise = min(1.0, max(0.0, event.noise))
-    if event.downbeat:
-        return min(1.0, 0.55 + 0.45 * noise)
-    return 0.32 + 0.48 * noise
-
-
-def _eventDip(event: BeatEvent) -> float:
-    if event.downbeat:
-        return 0.12
-    return 0.05
-
-
 def _eventGaps(events: tuple[BeatEvent, ...], index: int) -> tuple[float, float]:
     event = events[index]
     gap_after = event.duration if event.duration > 0.0 else 0.0
@@ -135,22 +122,29 @@ def _eventDeviation(
     gap_before: float,
     gap_after: float,
 ) -> float:
-    peak = _eventPeak(event) - VISUAL_INTENSITY_BASELINE
-    trough = -_eventDip(event)
-    rise = min(0.2, max(0.05, gap_before * 0.26))
-    dip_span = min(0.14, max(0.035, gap_before * 0.18))
-    before = event.time - time
-    if before > 0.0:
-        if before <= rise:
-            progress = 1.0 - before / rise
-            return trough + (peak - trough) * progress**3.2
-        if before <= rise + dip_span:
-            progress = (before - rise) / dip_span
-            smooth = 3.0 * progress * progress - 2.0 * progress * progress * progress
-            return trough * (1.0 - smooth)
-        return 0.0
-    decay = min(0.045, max(0.018, gap_after * 0.09))
-    return peak * math.exp(-(time - event.time) / decay)
+    distance = abs(time - event.time)
+    if time < event.time:
+        dip_center = min(0.2, gap_before * 0.36)
+        dip_width = dip_center / 3
+        span = dip_center - dip_width
+        if distance >= span:
+            if distance >= dip_center + dip_width:
+                return 0.0
+            offset = (distance - dip_center) / dip_width
+            depth = VISUAL_INTENSITY_BASELINE if event.downbeat else 0.05
+            return -depth * (1.0 - offset * offset) ** 3
+        width = 0.045
+    else:
+        span = min(0.28, gap_after * 0.52)
+        if distance >= span:
+            return 0.0
+        width = 0.065
+    noise = min(1.0, max(0.0, event.noise))
+    peak = (0.90 if event.downbeat else 0.56) + 0.04 * noise
+    envelope = (1.0 - (distance / span) ** 2) ** 3
+    return (
+        (peak - VISUAL_INTENSITY_BASELINE) * envelope / (1.0 + (distance / width) ** 2)
+    )
 
 
 def visualIntensityAt(result: BeatThisResult, time: float) -> float:

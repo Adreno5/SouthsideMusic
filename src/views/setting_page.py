@@ -2226,6 +2226,50 @@ class SettingPage(QWidget):
         )
         self.beat_bg_flash_intensity_card.setEnabled(cfg.beat_effect_bg_flash_enabled)
         self.beat_bg_flash_box.toggled.connect(self._onBeatBgFlashToggled)
+        self.beat_wave_box = self.addCheckSetting(
+            'setting_page.beat_effect_wave',
+            'setting_page.beat_effect_wave_description',
+            'beat_effect_wave_enabled',
+            advanced=True,
+        )
+        self.beat_wave_intensity_card = self.addNumberSetting(
+            'setting_page.beat_effect_wave_intensity',
+            'setting_page.beat_effect_wave_intensity_description',
+            0,
+            1,
+            0.05,
+            'beat_effect_wave_intensity',
+            self._onBeatEffectChanged,
+            advanced=True,
+        )
+        self.beat_wave_bounce_card = self.addNumberSetting(
+            'setting_page.beat_effect_wave_bounce',
+            'setting_page.beat_effect_wave_bounce_description',
+            0,
+            1,
+            0.05,
+            'beat_effect_wave_bounce',
+            self._onBeatEffectChanged,
+            advanced=True,
+        )
+        self.beat_wave_stiffness_card = self.addNumberSetting(
+            'setting_page.beat_effect_wave_stiffness',
+            'setting_page.beat_effect_wave_stiffness_description',
+            0.25,
+            2,
+            0.05,
+            'beat_effect_wave_stiffness',
+            self._onBeatEffectChanged,
+            advanced=True,
+        )
+        for card in (
+            self.beat_wave_intensity_card,
+            self.beat_wave_bounce_card,
+            self.beat_wave_stiffness_card,
+        ):
+            card.setEnabled(cfg.beat_effect_wave_enabled)
+            self.beat_wave_box.toggled.connect(card.setEnabled)
+        self.beat_wave_box.checkStateChanged.connect(self._onBeatEffectChanged)
 
     def _onBeatBgFlashToggled(self, enabled: bool) -> None:
         cfg.beat_effect_bg_flash_enabled = enabled

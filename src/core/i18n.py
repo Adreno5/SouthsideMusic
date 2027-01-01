@@ -1642,6 +1642,26 @@ TRANSLATIONS: dict[str, list[str]] = {
         'Maximum whiteness of the background flash, from 0 to 1.',
         '背景闪白时的最大白度，范围 0 到 1。',
     ],
+    'setting_page.beat_effect_wave': ['Beat ripple', '节拍涟漪'],
+    'setting_page.beat_effect_wave_description': [
+        'Each beat sends a ripple from the current word or line, moving and tilting nearby controls.',
+        '每一拍从正在唱的词或当前歌词行向外扩散，带动播放页的封面、文字和按钮轻轻偏转，再弹回原位。',
+    ],
+    'setting_page.beat_effect_wave_intensity': ['Ripple strength', '涟漪强度'],
+    'setting_page.beat_effect_wave_intensity_description': [
+        'Adjust how far controls move and tilt with each beat.',
+        '调整控件随节拍移动和旋转的幅度。',
+    ],
+    'setting_page.beat_effect_wave_bounce': ['Ripple rebound', '涟漪回弹程度'],
+    'setting_page.beat_effect_wave_bounce_description': [
+        'Adjust how much controls bounce on return. Set to 0 for a smooth return or 1 for the strongest rebound.',
+        '控制回位时的摆动幅度。0 平稳归位，1 回弹最明显。',
+    ],
+    'setting_page.beat_effect_wave_stiffness': ['Spring stiffness', '弹簧强度'],
+    'setting_page.beat_effect_wave_stiffness_description': [
+        'Set how quickly the ripple settles. Higher values pull controls back faster. The default is 1.',
+        '控制节拍涟漪的回位速度。数值越高，控件归位越快，默认值为 1。',
+    ],
     'setting_page.fft_min_frequency_hz': [
         'Visual Range Low (Hz)',
         '可视化低频下限（Hz）',

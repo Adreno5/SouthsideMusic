@@ -735,6 +735,65 @@ class SettingPageTests(unittest.TestCase):
         self.assertEqual(group.objectName(), 'setting_page.group_experimental')
         self.assertNotEqual(group, self.page.options_widget)
 
+    def test_beat_wave_controls_are_independent_of_flash(self) -> None:
+        self.page.search_input.setText('涟漪')
+        box = self.page.beat_wave_box
+        self.assertTrue(box.isVisible())
+        flash = cfg.beat_effect_bg_flash_enabled
+        enabled = box.isChecked()
+        self.save_config.reset_mock()
+        box.click()
+        self.save_config.assert_called_once()
+        self.assertEqual(_configToJsonObject()['beat_effect_wave_enabled'], not enabled)
+        self.assertEqual(self.page.beat_wave_intensity_card.isEnabled(), not enabled)
+        self.assertEqual(self.page.beat_wave_bounce_card.isEnabled(), not enabled)
+        self.assertEqual(self.page.beat_wave_stiffness_card.isEnabled(), not enabled)
+        spring = self.page.beat_wave_stiffness_card.findChild(SettableNumberViewer)
+        spring.valueChanged.emit(1.25)
+        self.assertAlmostEqual(
+            _configToJsonObject()['beat_effect_wave_stiffness'], 1.25
+        )
+        bounce = self.page.beat_wave_bounce_card.findChild(SettableNumberViewer)
+        bounce.valueChanged.emit(0.35)
+        self.assertAlmostEqual(_configToJsonObject()['beat_effect_wave_bounce'], 0.35)
+        self.assertEqual(cfg.beat_effect_bg_flash_enabled, flash)
+        _applyConfigJsonObject({'beat_effect_wave_intensity': 2.0})
+        self.assertEqual(cfg.beat_effect_wave_intensity, 1.0)
+        _applyConfigJsonObject({'beat_effect_wave_bounce': -0.25})
+        self.assertEqual(cfg.beat_effect_wave_bounce, 0.0)
+        _applyConfigJsonObject({'beat_effect_wave_stiffness': 0})
+        self.assertEqual(cfg.beat_effect_wave_stiffness, 0.25)
+
+    def test_each_beat_follows_its_word_and_keeps_the_previous_wave(self) -> None:
+        from core.lyrics import LyricManager
+
+        ctx = self.page.ctx
+        ctx.config = cfg
+        cfg.enable_lyric_handoff = False
+        mgr = LyricManager()
+        ctx.mgr = mgr.lrc
+        ctx.ymgr = mgr.yrc
+        ctx.transmgr = mgr.translation
+        mgr.applyLyrics('', '[1000,500](1000,200,0)一(1200,300,0)二', '', 2)
+        with patch('views.lyrics_viewer.event_bus'):
+            viewer = LyricsViewer(ctx)
+        self.addCleanup(viewer.deleteLater)
+        ctx.playing_manager.getDisplaySmoothPosition.return_value = 1.1
+        viewer.updateDatas(0)
+        viewer.setBeatWaves({1.05: (0.05, 0.9)})
+        first = viewer.beat_waves[1.05]
+        self.assertEqual(first.word, (0, 0))
+        ctx.playing_manager.getDisplaySmoothPosition.return_value = 1.25
+        viewer.updateDatas(0)
+        viewer.setBeatWaves({1.05: (0.2, 0.9), 1.22: (0.03, 0.6)})
+        second = viewer.beat_waves[1.22]
+        self.assertEqual(second.word, (0, 1))
+        self.assertIs(viewer.beat_waves[1.05], first)
+        self.assertGreater(second.origin.x(), first.origin.x())
+        self.assertAlmostEqual(first.age, 0.2)
+        viewer.setBeatWaves({})
+        self.assertFalse(viewer.beat_waves)
+
     def test_crossfade_beat_this_defaults_on_and_saves_independently(self) -> None:
         self.page.search_input.setText('节拍对齐')
         card = self._card('setting_page.crossfade_use_beat_this')

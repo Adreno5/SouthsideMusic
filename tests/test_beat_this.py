@@ -151,7 +151,7 @@ class BeatThisTests(unittest.TestCase):
         ]
         increments = [current - previous for previous, current in zip(rise, rise[1:])]
         self.assertTrue(all(value > 0.0 for value in increments))
-        self.assertEqual(increments, sorted(increments))
+        self.assertGreater(increments[-1], sum(increments[:-1]))
         self.assertAlmostEqual(
             beat_this.visualIntensityAt(result, 1.0 + shift - 0.001),
             quiet_peak,
@@ -175,6 +175,59 @@ class BeatThisTests(unittest.TestCase):
             ),
             baseline,
         )
+
+    def test_visual_peaks_stay_in_separate_bands_at_different_tempos(self) -> None:
+        peaks: dict[bool, list[float]] = {False: [], True: []}
+        for gap in (0.08, 0.12, 0.3, 0.5, 0.8, 2.0):
+            events = tuple(
+                beat_this.BeatEvent(1.0 + index * gap, strong, gap, noise)
+                for index, (strong, noise) in enumerate([
+                    (True, 1.0),
+                    (False, 0.0),
+                    (False, 1.0),
+                    (True, 0.0),
+                ])
+            )
+            result = beat_this.BeatThisResult(
+                'final0',
+                10.0,
+                tuple(event.time for event in events),
+                tuple(event.time for event in events if event.downbeat),
+                events,
+            )
+            for event in events:
+                t = event.time + beat_this.VISUAL_INTENSITY_TIME_SHIFT
+                peak = beat_this.visualIntensityAt(result, t)
+                peaks[event.downbeat].append(peak)
+                for direction in (-1, 1):
+                    self.assertLess(
+                        beat_this.visualIntensityAt(result, t + direction * 0.001),
+                        peak,
+                    )
+        for values in peaks.values():
+            self.assertLessEqual(max(values) - min(values), 0.05)
+        self.assertGreater(min(peaks[True]) - max(peaks[False]), 0.25)
+
+    def test_visual_pulse_is_smooth_but_narrow(self) -> None:
+        result = beat_this.BeatThisResult(
+            'final0',
+            2.0,
+            (1.0,),
+            (1.0,),
+            (beat_this.BeatEvent(1.0, True, 0.5, 0.5),),
+        )
+        t = 1.0 + beat_this.VISUAL_INTENSITY_TIME_SHIFT
+        baseline = beat_this.VISUAL_INTENSITY_BASELINE
+        samples = np.array([
+            beat_this.visualIntensityAt(result, t + ms / 1000)
+            for ms in range(-300, 301)
+        ])
+        self.assertEqual(np.argmax(samples), 300)
+        pulse = (samples - baseline) / (samples[300] - baseline)
+        self.assertGreater(min(pulse[292:309]), 0.94)
+        self.assertLess(max(pulse[230], pulse[370]), 0.5)
+        self.assertLess(np.abs(np.diff(pulse, n=2)).max(), 0.003)
+        self.assertLess(np.abs(np.diff(np.maximum(pulse, 0), n=2)).max(), 0.003)
 
     def test_worker_beat_noise_tracks_broadband_loudness(self) -> None:
         rate = beat_this_worker.SAMPLE_RATE
@@ -214,7 +267,7 @@ class BeatThisTests(unittest.TestCase):
         )
         cfg.beat_effect_bg_flash_enabled = True
         cfg.beat_effect_bg_flash_intensity = 0.5
-        peak = 0.32 + 0.48 * 0.8
+        peak = 0.56 + 0.04 * 0.8
         expected = (
             (peak - beat_this.VISUAL_INTENSITY_BASELINE)
             / (1.0 - beat_this.VISUAL_INTENSITY_BASELINE)
@@ -237,6 +290,123 @@ class BeatThisTests(unittest.TestCase):
             beat_effects.flashWhite(QColor(0, 100, 200), 0.0).getRgb(),
             QColor(0, 100, 200).getRgb(),
         )
+
+    def test_wave_propagates_tilts_and_returns_to_rest(self) -> None:
+        from PySide6.QtCore import QPointF
+
+        from core.beat_effects import BeatWave, beatWaveTransform
+
+        cfg.beat_effect_wave_bounce = 1.0
+        cfg.beat_effect_wave_stiffness = 1.0
+        center = QPointF(100, 100)
+        left = QPointF(200, 100)
+        right = QPointF(0, 100)
+        wave = (BeatWave(0.17, 1.0, QPointF()),)
+        cover = beatWaveTransform(wave, left, center, 200, 200)
+        line = beatWaveTransform(wave, right, center, 200, 200)
+        self.assertLess(cover.map(center).x(), 96)
+        self.assertGreater(line.map(center).x(), 104)
+        leading = beatWaveTransform(
+            (BeatWave(0.10, 1.0, QPointF()),), left, center, 200, 200
+        )
+        self.assertLess(leading.m12(), -0.01)
+        self.assertGreater(cover.m12(), 0.005)
+        self.assertTrue(
+            beatWaveTransform(wave, QPointF(500, 100), center, 200, 200).isIdentity()
+        )
+        rebound = beatWaveTransform(
+            (BeatWave(0.32, 1.0, QPointF()),), left, center, 200, 200
+        )
+        self.assertGreater(rebound.map(center).x(), 100)
+        self.assertTrue(
+            beatWaveTransform(
+                (BeatWave(1.0, 1.0, QPointF()),), left, center, 200, 200
+            ).isIdentity()
+        )
+        self.assertTrue(beatWaveTransform(wave, center, center, 200, 200).isIdentity())
+
+    def test_wave_bounce_changes_rebound_without_losing_the_push(self) -> None:
+        from PySide6.QtCore import QPointF
+
+        from core.beat_effects import BeatWave, beatWaveTransform
+
+        center = QPointF(140, 0)
+        pushes = []
+        rebounds = []
+        for bounce in (0.0, 0.2, 1.0):
+            cfg.beat_effect_wave_bounce = bounce
+            offsets = [
+                beatWaveTransform(
+                    (BeatWave(ms / 1000, 1.0, QPointF()),), QPointF(), center, 40, 40
+                )
+                .map(center)
+                .x()
+                - center.x()
+                for ms in range(0, 650, 5)
+            ]
+            pushes.append(max(offsets))
+            rebounds.append(-min(offsets))
+        self.assertLess(max(pushes) - min(pushes), 0.5)
+        self.assertAlmostEqual(rebounds[0], 0.0)
+        self.assertGreater(rebounds[1], 0)
+        self.assertLess(rebounds[1], rebounds[2] * 0.3)
+
+    def test_stiffer_springs_return_sooner_without_changing_push_distance(self) -> None:
+        from PySide6.QtCore import QPointF
+
+        from core.beat_effects import BeatWave, beatWaveTransform
+
+        cfg.beat_effect_wave_bounce = 0.0
+        center = QPointF(140, 0)
+        peaks = []
+        returns = []
+        for stiffness in (0.25, 1.0, 2.0):
+            cfg.beat_effect_wave_stiffness = stiffness
+            offsets = [
+                beatWaveTransform(
+                    (BeatWave(ms / 1000, 1.0, QPointF()),), QPointF(), center, 40, 40
+                )
+                .map(center)
+                .x()
+                - center.x()
+                for ms in range(0, 1200, 5)
+            ]
+            peaks.append(max(offsets))
+            returns.append(max(i for i, x in enumerate(offsets) if x > 0.1))
+            self.assertAlmostEqual(offsets[-1], 0)
+        self.assertGreater(returns[0], returns[1])
+        self.assertGreater(returns[1], returns[2])
+        self.assertLess(max(peaks) - min(peaks), 0.5)
+
+    def test_wave_uses_beat_strength_independently_of_flash(self) -> None:
+        from core.beat_effects import beatWaves
+
+        result = beat_this.BeatThisResult(
+            'final0',
+            4.0,
+            (1.0, 1.5),
+            (1.5,),
+            (beat_this.BeatEvent(1.0, False, 0.5), beat_this.BeatEvent(1.5, True, 0.5)),
+        )
+        player = SimpleNamespace(isPlaying=lambda: True, getSmoothPosition=lambda: 1.6)
+        ctx = SimpleNamespace(
+            player=player, playing_manager=SimpleNamespace(beatThisResult=result)
+        )
+        cfg.beat_detection_enabled = True
+        cfg.beat_effect_bg_flash_enabled = False
+        cfg.beat_effect_wave_enabled = True
+        cfg.beat_effect_wave_intensity = 0.6
+        weak, strong = beatWaves(ctx).values()
+        self.assertGreater(strong[1], weak[1])
+        self.assertAlmostEqual(strong[0], 0.12)
+        cfg.beat_effect_wave_enabled = False
+        self.assertFalse(beatWaves(ctx))
+        cfg.beat_effect_wave_enabled = True
+        cfg.beat_effect_wave_intensity = 0.0
+        self.assertFalse(beatWaves(ctx))
+        cfg.beat_effect_wave_intensity = 1.0
+        player.isPlaying = lambda: False
+        self.assertFalse(beatWaves(ctx))
 
     def test_worker_peaks_and_downbeat_snapping(self) -> None:
         beat_logits = np.full(100, -1.0, dtype=np.float32)

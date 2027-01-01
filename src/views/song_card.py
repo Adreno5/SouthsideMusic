@@ -67,6 +67,7 @@ from core import theme
 from views.list_widget import SListWidget
 from views.image_label import SImageLabel
 from views.folder_card import CloudFolderCard, LocalFolderCard
+from views.scroll_label import ScrollingLabel, ScrollingSubtitleLabel
 from views.song_export import exportSong
 
 
@@ -231,11 +232,7 @@ class SearchSongCard(QWidget):
         self.ring.setFixedSize(100, 100)
         top_layout.addWidget(self.ring)
         artists_text = '、'.join(a.name for a in info.artists)
-        title_label = SubtitleLabel(info.name)
-        title_label.setSizePolicy(
-            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
-        )
-        title_label.setWordWrap(True)
+        title_label = ScrollingSubtitleLabel(info.name)
 
         topright_layout = QVBoxLayout()
         topright_layout.addSpacerItem(
@@ -244,11 +241,7 @@ class SearchSongCard(QWidget):
             )
         )
         topright_layout.addWidget(title_label)
-        artists_label = QLabel(artists_text)
-        artists_label.setSizePolicy(
-            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
-        )
-        artists_label.setWordWrap(True)
+        artists_label = ScrollingLabel(artists_text)
         topright_layout.addWidget(artists_label)
         topright_layout.addSpacerItem(
             QSpacerItem(
@@ -512,28 +505,19 @@ class _SongCardItem(QWidget):
         self.img_label.setFixedSize(50, 50)
         self.img_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         layout.addWidget(self.img_label)
-
         text_layout = QVBoxLayout()
         text_layout.setContentsMargins(0, 0, 0, 0)
         text_layout.setSpacing(2)
         text_layout.addSpacerItem(
             QSpacerItem(0, 0, QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
         )
-        title_label = SubtitleLabel(storable.name)
+        title_label = ScrollingSubtitleLabel(storable.name)
         title_label.setToolTip(storable.name)
-        title_label.setSizePolicy(
-            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
-        )
-        title_label.setWordWrap(True)
         text_layout.addWidget(title_label)
-        artists_label = QLabel(
+        artists_label = ScrollingLabel(
             '、'.join(obj.name for obj in storable.artists if obj.name)
         )
         artists_label.setToolTip(artists_label.text())
-        artists_label.setSizePolicy(
-            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
-        )
-        artists_label.setWordWrap(True)
         text_layout.addWidget(artists_label)
         text_layout.addSpacerItem(
             QSpacerItem(0, 0, QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)

@@ -29,7 +29,7 @@ from PySide6.QtWidgets import (
 from qfluentwidgets import RoundMenu
 from core.i18n import tr
 from services.events import Events, event_bus
-from qfluentwidgets import SubtitleLabel
+from views.scroll_label import ScrollingLabel, ScrollingSubtitleLabel
 
 
 def _setImage(label: QLabel, image: QImage) -> None:
@@ -98,7 +98,7 @@ class LocalFolderCard(QWidget):
         self.img_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         layout.addWidget(self.img_label)
 
-        title_label = QLabel(folder.folder_name)
+        title_label = ScrollingLabel(folder.folder_name)
         f = title_label.font()
         f.setPointSize(10)
         title_label.setFont(f)
@@ -106,7 +106,6 @@ class LocalFolderCard(QWidget):
             Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft
         )
         title_label.font().setPointSize(16)
-        title_label.setWordWrap(True)
         title_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         layout.addWidget(title_label)
 
@@ -196,7 +195,7 @@ class CloudFolderCard(QWidget):
         self.img_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         layout.addWidget(self.img_label)
 
-        title_label = QLabel(folder.folder_name)
+        title_label = ScrollingLabel(folder.folder_name)
         f = title_label.font()
         f.setPointSize(10)
         title_label.setFont(f)
@@ -204,7 +203,6 @@ class CloudFolderCard(QWidget):
             Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft
         )
         title_label.font().setPointSize(16)
-        title_label.setWordWrap(True)
         title_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         layout.addWidget(title_label)
 
@@ -261,15 +259,12 @@ class SearchCloudFolderCard(QWidget):
             )
         )
 
-        title_label = SubtitleLabel(folder.folder_name)
+        title_label = ScrollingSubtitleLabel(folder.folder_name)
         title_label.setAlignment(Qt.AlignmentFlag.AlignLeft)
-        title_label.setWordWrap(True)
         title_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         right_layout.addWidget(title_label)
 
-        author_label = QLabel(folder.author)
-        title_label.setAlignment(Qt.AlignmentFlag.AlignLeft)
-        author_label.setWordWrap(True)
+        author_label = ScrollingLabel(folder.author)
         author_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         right_layout.addWidget(author_label)
 

@@ -22,7 +22,6 @@ from qfluentwidgets import (
     MessageBox,
     PillToolButton,
     SearchLineEdit,
-    TitleLabel,
 )
 
 from core.models import CloudFolderInfo, LocalFolderInfo, SongStorable
@@ -38,6 +37,7 @@ from views.song_card import (
     _SongCardItem,
 )
 from views.song_list import SongListWidget
+from views.scroll_label import ScrollingTitleLabel
 
 _logger = logging.getLogger(__name__)
 
@@ -57,7 +57,7 @@ class FavoritesPage(QWidget):
 
         global_layout = QVBoxLayout(self)
 
-        self.title_label = TitleLabel(tr('favorites_page.none'))
+        self.title_label = ScrollingTitleLabel(tr('favorites_page.none'))
         buttons_layout = FlowLayout()
         self.playall_btn = PrimaryPushButton('')
         self.playall_btn.setIcon(FluentIcon.PLAY_SOLID)

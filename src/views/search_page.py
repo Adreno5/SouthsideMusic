@@ -214,6 +214,7 @@ class SearchPage(QWidget):
     def _addSongResult(self, song: SearchSongInfo) -> None:
         item = QListWidgetItem()
         content_widget = SearchSongCard(song, lambda c: self._mwindow.play(c), self.ctx)
+        item.setSizeHint(QSize(0, content_widget.sizeHint().height()))
         self.lst.addItem(item)
         self.lst.setItemWidget(item, content_widget)
         self.cards.append(content_widget)

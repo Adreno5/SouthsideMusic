@@ -4,6 +4,7 @@ import hashlib
 import sys
 import tempfile
 import unittest
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -202,16 +203,55 @@ class DownloaderTests(unittest.TestCase):
         progress: list[tuple[int, int]] = []
         calls: list[str | None] = []
         get = rangedGet(payload, calls)
-        with patch.object(downloader.requests, 'get', side_effect=get):
+        with (
+            patch.object(downloader.requests, 'get', side_effect=get),
+            patch.object(downloader.requests, 'head') as head,
+        ):
             success, total = downloader.downloadStream(
                 'https://example.com/stream.bin',
                 str(destination),
                 lambda downloaded, size: progress.append((downloaded, size)),
             )
+            head.assert_not_called()
         self.assertTrue(success)
         self.assertEqual(total, len(payload))
         self.assertEqual(destination.read_bytes(), payload)
         self.assertEqual(progress[-1], (len(payload), len(payload)))
+        self.assertEqual(list(destination.parent.glob('*.part')), [])
+
+    def test_resume_does_not_append_full_response_to_existing_prefix(self) -> None:
+        destination = Path(self.temp.name) / 'stream.bin'
+        payload = b'0123456789'
+        for reject in (False, True):
+            with self.subTest(reject=reject):
+                destination.write_bytes(payload[:3])
+                calls: list[str | None] = []
+                with (
+                    patch.object(downloader.requests, 'head'),
+                    patch.object(
+                        downloader.requests,
+                        'get',
+                        side_effect=rangedGet(payload, calls, reject),
+                    ),
+                ):
+                    result = downloader.downloadStream(
+                        'https://example.com/stream.bin', str(destination), start_byte=3
+                    )
+                self.assertEqual(result, (True, len(payload)))
+                self.assertEqual(destination.read_bytes(), payload)
+                self.assertIn('bytes=3-9', calls)
+
+    def test_failed_download_preserves_previous_file(self) -> None:
+        destination = Path(self.temp.name) / 'model.bin'
+        destination.write_bytes(b'original')
+        with patch.object(
+            downloader.requests, 'get', return_value=FakeResponse(b'new')
+        ):
+            with self.assertRaises(ValueError):
+                downloader.downloadFile(
+                    'https://example.com/model.bin', destination, size=4
+                )
+        self.assertEqual(destination.read_bytes(), b'original')
         self.assertEqual(list(destination.parent.glob('*.part')), [])
 
     def test_download_streaming_stops_on_cancel(self) -> None:
@@ -227,13 +267,21 @@ class DownloaderTests(unittest.TestCase):
             delivered.append(chunk)
             cancelled['value'] = True
 
-        with patch.object(downloader.requests, 'get', return_value=response):
+        def chunks() -> Iterator[bytes]:
+            yield payload[:10]
+            self.fail('Read another chunk after cancellation')
+
+        with (
+            patch.object(downloader.requests, 'get', return_value=response),
+            patch.object(response, 'iter_content', return_value=chunks()),
+        ):
             downloaded, total = downloader.downloadStreaming(
                 'https://example.com/audio.bin',
                 receive,
                 cancel=lambda: cancelled['value'],
             )
         self.assertEqual(downloaded, len(delivered[0]))
+        self.assertEqual(delivered, [payload[:10]])
         self.assertEqual(total, len(payload))
         self.assertEqual(len(delivered), 1)
 

@@ -29,7 +29,7 @@ import shiboken6
 from core import models
 from core.app_context import AppContext
 from core.deferred_writes import DeferredWriter
-from core.downloader import TaskManager, _DownloadWorker, throttledProgress
+from core.downloader import TaskManager, downloadBytes, throttledProgress
 from core.favorites import FavoritesManager
 from core.models import ArtistInfo, SongInfo, SongStorable
 from services.events import Events, EventBus, event_bus
@@ -253,13 +253,20 @@ class BackgroundTaskTests(unittest.TestCase):
                 report(progress)
         self.assertEqual(updates, [0.1, 0.3, 1.0])
         updates.clear()
-        worker = _DownloadWorker('', {}, None, 1, 1, updates.append)
         with (
             patch('core.downloader.requests.get') as get,
+            patch('core.downloader.requests.head') as head,
             patch('core.downloader.time.monotonic', return_value=1),
         ):
-            get.return_value.iter_content.return_value = [b'x'] * 1024
-            self.assertEqual(worker._download_single(1024), b'x' * 1024)
+            response = get.return_value
+            response.__enter__.return_value = response
+            response.headers = {'content-length': '1024'}
+            response.iter_content.return_value = [b'x'] * 1024
+            self.assertEqual(
+                downloadBytes('https://example.com/audio', progress=updates.append),
+                b'x' * 1024,
+            )
+            head.assert_not_called()
         self.assertEqual(updates, [1 / 1024, 1.0])
 
     def test_parent_deleted_while_task_runs_skips_finished_callback(self) -> None:

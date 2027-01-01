@@ -1,17 +1,23 @@
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import io
 import logging
 import math
 import os
-
+from pathlib import Path
+import tempfile
 import threading
 import time
-from typing import Callable, Dict, Optional
-from core.config import cfg
+from typing import IO, Callable, Dict, Optional
 
 from PySide6.QtCore import QObject, Signal
-import shiboken6
-from services.events import Events, event_bus
 import requests
+import shiboken6
+
+from core.config import cfg
+from services.events import Events, event_bus
+
+_logger = logging.getLogger(__name__)
 
 
 def throttledProgress(emit: Callable[[float], None]) -> Callable[[float], None]:
@@ -73,153 +79,200 @@ class DownloadingManager(QObject):
         self.downloadFinished.emit(data)
 
 
+def _readResponse(
+    response: requests.Response,
+    receive: Callable[[bytes], object],
+    progress: Callable[[int, int], None] | None = None,
+    cancel: Callable[[], bool] | None = None,
+) -> tuple[int, int]:
+    response.raise_for_status()
+    total = int(response.headers.get('content-length', 0))
+    if response.headers.get('content-encoding', 'identity') != 'identity':
+        total = 0
+    downloaded = 0
+    if cancel and cancel():
+        return downloaded, total
+    for chunk in response.iter_content(chunk_size=65536):
+        if cancel and cancel():
+            return downloaded, total
+        if chunk:
+            receive(chunk)
+            downloaded += len(chunk)
+            if progress:
+                progress(downloaded, total)
+            if cancel and cancel():
+                return downloaded, total
+    if total and downloaded != total:
+        raise ValueError(f'Expected {total} bytes, received {downloaded}')
+    return downloaded, total
+
+
+def downloadStreaming(
+    url: str,
+    receive: Callable[[bytes], object],
+    cancel: Callable[[], bool] | None = None,
+) -> tuple[int, int]:
+    with requests.get(url, stream=True, timeout=30) as response:
+        return _readResponse(response, receive, cancel=cancel)
+
+
+def _download(
+    url: str,
+    output: IO[bytes],
+    progress: Callable[[int, int], None] | None,
+    headers: dict | None = None,
+    data: dict | None = None,
+    timeout: float | tuple[float, float] = 30,
+    start_byte: int = 0,
+) -> int:
+    headers = {'Accept-Encoding': 'identity', **(headers or {})}
+    with requests.get(
+        url, headers=headers, data=data, stream=True, timeout=timeout
+    ) as response:
+        response.raise_for_status()
+        total = int(response.headers.get('content-length', 0))
+        if start_byte and output.seek(0, os.SEEK_END) < start_byte:
+            start_byte = 0
+        threads = min(
+            max(1, int(cfg.download_concurrent_threads)),
+            math.ceil((total - start_byte) / (1024 * 1024)),
+        )
+        if (
+            not total
+            or start_byte > total
+            or (threads <= 1 and not start_byte)
+            or response.headers.get('accept-ranges', '').lower() != 'bytes'
+            or response.headers.get('content-encoding', 'identity') != 'identity'
+            or 'Range' in headers
+        ):
+            output.seek(0)
+            output.truncate()
+            return _readResponse(response, output.write, progress)[0]
+
+    output.truncate(total)
+    if start_byte == total:
+        return total
+    chunk_size = math.ceil((total - start_byte) / threads)
+    downloaded = start_byte
+    lock = threading.Lock()
+
+    def downloadRange(start: int) -> None:
+        nonlocal downloaded
+        end = min(start + chunk_size, total) - 1
+        request_headers = {**headers, 'Range': f'bytes={start}-{end}'}
+        with requests.get(
+            url, headers=request_headers, data=data, stream=True, timeout=timeout
+        ) as part:
+            part.raise_for_status()
+            if (
+                part.status_code != 206
+                or part.headers.get('content-range') != f'bytes {start}-{end}/{total}'
+            ):
+                raise ValueError('Server did not return the requested range')
+            offset = start
+            for chunk in part.iter_content(chunk_size=65536):
+                if offset + len(chunk) > end + 1:
+                    raise ValueError('Oversized download range')
+                with lock:
+                    output.seek(offset)
+                    output.write(chunk)
+                    offset += len(chunk)
+                    downloaded += len(chunk)
+                    if progress:
+                        progress(downloaded, total)
+            if offset != end + 1:
+                raise ValueError('Incomplete download range')
+
+    try:
+        with ThreadPoolExecutor(max_workers=threads) as executor:
+            list(executor.map(downloadRange, range(start_byte, total, chunk_size)))
+        return downloaded
+    except (ValueError, requests.RequestException):
+        output.seek(0)
+        output.truncate()
+        with requests.get(
+            url, headers=headers, data=data, stream=True, timeout=timeout
+        ) as response:
+            received, _ = _readResponse(response, output.write, progress)
+            if received != total:
+                raise ValueError('Incomplete download')
+            return received
+
+
+def _fractionProgress(
+    progress: Callable[[float], None] | None,
+) -> Callable[[int, int], None] | None:
+    if progress is None:
+        return None
+    emit = throttledProgress(progress)
+
+    def report(downloaded: int, total: int) -> None:
+        if total:
+            emit(downloaded / total)
+
+    return report
+
+
 def downloadBytes(
     url: str,
-    headers: dict,
-    data: dict | None,
-    progress: Callable[[float], None],
+    headers: dict | None = None,
+    data: dict | None = None,
+    progress: Callable[[float], None] | None = None,
+    timeout: float | tuple[float, float] = 30,
 ) -> bytes:
-    return _DownloadWorker(
-        url, headers, data, int(cfg.download_concurrent_threads), 4096, progress
-    ).run()
-
-
-class _DownloadWorker:
-    def __init__(
-        self,
-        url: str,
-        headers: Dict,
-        data: Optional[Dict],
-        max_chunk_threads: int,
-        min_chunk_size: int,
-        progress: Callable[[float], None],
-    ):
-        self.url = url
-        self.headers = headers.copy()
-        self.data = data
-        self.max_chunk_threads = max_chunk_threads
-        self.min_chunk_size = min_chunk_size
-        self.progress = throttledProgress(progress)
-
-    def run(self) -> bytes:
+    with io.BytesIO() as output:
         try:
-            total_length, accept_ranges = self._probe_download()
-            if total_length <= 0 or not accept_ranges:
-                return self._download_single(total_length)
+            _download(url, output, _fractionProgress(progress), headers, data, timeout)
+        except (requests.RequestException, ValueError):
+            return b''
+        return output.getvalue()
 
-            return self._download_chunks(total_length)
-        except Exception:
-            return bytes()
 
-    def _probe_download(self) -> tuple[int, bool]:
-        response = requests.head(
-            self.url,
-            headers=self.headers,
-            timeout=10,
-            allow_redirects=True,
-        )
-        response.raise_for_status()
-        total_length = int(response.headers.get('content-length', 0))
-        accept_ranges = response.headers.get('accept-ranges', '').lower() == 'bytes'
-        return total_length, accept_ranges
-
-    def _download_single(self, total_length: int) -> bytes:
-        response = requests.get(
-            self.url,
-            headers=self.headers,
-            data=self.data,
-            stream=True,
-            timeout=30,
-        )
-        response.raise_for_status()
-
-        if total_length <= 0:
-            total_length = int(response.headers.get('content-length', 0))
-
-        downloaded = 0
-        final_data = bytearray()
-        for chunk in response.iter_content(chunk_size=self.min_chunk_size):
-            if not chunk:
-                continue
-
-            final_data.extend(chunk)
-            downloaded += len(chunk)
-            if total_length > 0:
-                self.progress(downloaded / total_length)
-
-        return bytes(final_data)
-
-    def _download_chunks(self, total_length: int) -> bytes:
-        chunk_size = max(
-            self.min_chunk_size,
-            math.ceil(total_length / self.max_chunk_threads),
-        )
-        ranges: list[tuple[int, int]] = []
-        start = 0
-        while start < total_length:
-            end = min(start + chunk_size - 1, total_length - 1)
-            ranges.append((start, end))
-            start = end + 1
-
-        progress_by_chunk = [0] * len(ranges)
-        progress_lock = threading.Lock()
-
-        def on_chunk_progress(index: int, bytes_downloaded: int) -> None:
-            with progress_lock:
-                progress_by_chunk[index] = bytes_downloaded
-                downloaded = sum(progress_by_chunk)
-                self.progress(downloaded / total_length)
-
-        with ThreadPoolExecutor(max_workers=len(ranges)) as executor:
-            futures = {
-                executor.submit(
-                    self._download_range,
-                    index,
-                    start,
-                    end,
-                    on_chunk_progress,
-                ): index
-                for index, (start, end) in enumerate(ranges)
-            }
-            results: list[bytes] = [b''] * len(ranges)
-            for future in as_completed(futures):
-                index = futures[future]
-                results[index] = future.result()
-
-        return b''.join(results)
-
-    def _download_range(
-        self,
-        index: int,
-        start: int,
-        end: int,
-        progress: Callable[[int, int], None],
-    ) -> bytes:
-        headers = self.headers.copy()
-        headers['Range'] = f'bytes={start}-{end}'
-        response = requests.get(
-            self.url,
-            headers=headers,
-            data=self.data,
-            stream=True,
-            timeout=30,
-        )
-        response.raise_for_status()
-
-        chunk_data = bytearray()
-        for chunk in response.iter_content(chunk_size=8192):
-            if not chunk:
-                continue
-
-            chunk_data.extend(chunk)
-            progress(index, len(chunk_data))
-
-        expected = end - start + 1
-        if len(chunk_data) != expected:
-            raise ValueError(
-                f'Chunk size mismatch: expected {expected}, got {len(chunk_data)}'
+def downloadFile(
+    url: str,
+    destination: Path,
+    progress: Callable[[float], None] | None = None,
+    sha256: str | None = None,
+    size: int | None = None,
+) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    output = tempfile.NamedTemporaryFile(
+        dir=destination.parent, suffix='.part', delete=False
+    )
+    temporary = Path(output.name)
+    try:
+        with output:
+            received = _download(
+                url, output, _fractionProgress(progress), timeout=(15, 60)
             )
-        return bytes(chunk_data)
+            if not received or (size is not None and received != size):
+                raise ValueError(f'Incomplete download: {destination.name}')
+            if sha256:
+                output.seek(0)
+                if hashlib.file_digest(output, 'sha256').hexdigest() != sha256:
+                    raise ValueError(f'SHA256 mismatch: {destination.name}')
+        temporary.replace(destination)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def downloadStream(
+    url: str,
+    dest_path: str,
+    on_progress: Callable[[int, int], None] | None = None,
+    start_byte: int = 0,
+    headers: dict | None = None,
+    data: dict | None = None,
+) -> tuple[bool, int]:
+    try:
+        with open(dest_path, 'r+b' if os.path.exists(dest_path) else 'wb') as output:
+            total = _download(
+                url, output, on_progress, headers, data, start_byte=start_byte
+            )
+            return True, total
+    except Exception:
+        _logger.exception('stream download failed')
+        return False, 0
 
 
 class TaskManager(QObject):
@@ -313,144 +366,3 @@ def asyncTask(
     manager.taskFinished.connect(__finish)
     manager.start()
     return manager
-
-
-_stream_logger = logging.getLogger(__name__)
-
-_MIN_STREAM_CHUNK = 4096
-
-
-def downloadStream(
-    url: str,
-    dest_path: str,
-    on_progress: Callable[[int, int], None] | None = None,
-    start_byte: int = 0,
-    headers: Optional[Dict] = None,
-    data: Optional[Dict] = None,
-) -> tuple[bool, int]:
-    request_headers = headers.copy() if headers else {}
-
-    try:
-        probe = requests.head(
-            url,
-            headers=request_headers,
-            timeout=10,
-            allow_redirects=True,
-        )
-        probe.raise_for_status()
-        total_length = int(probe.headers.get('content-length', 0))
-        accept_ranges = probe.headers.get('accept-ranges', '').lower() == 'bytes'
-
-        if total_length <= 0 or not accept_ranges:
-            return _download_stream_single(
-                url, dest_path, on_progress, start_byte, request_headers, data
-            )
-
-        remaining = total_length - start_byte
-        if remaining <= 0:
-            return True, total_length
-
-        num_threads = min(
-            int(cfg.download_concurrent_threads),
-            max(1, math.ceil(remaining / _MIN_STREAM_CHUNK)),
-        )
-        chunk_size = math.ceil(remaining / num_threads)
-        ranges: list[tuple[int, int]] = []
-        for i in range(num_threads):
-            chunk_start = start_byte + i * chunk_size
-            chunk_end = min(chunk_start + chunk_size - 1, total_length - 1)
-            if chunk_start <= chunk_end:
-                ranges.append((chunk_start, chunk_end))
-
-        if not os.path.exists(dest_path):
-            with open(dest_path, 'wb') as f:
-                f.truncate(total_length)
-        else:
-            with open(dest_path, 'r+b') as f:
-                f.truncate(total_length)
-
-        progress_by_chunk = [0] * len(ranges)
-        progress_lock = threading.Lock()
-        errors: list[Exception] = []
-
-        def _dl_range(index: int, start: int, end: int) -> None:
-            try:
-                hdrs = request_headers.copy()
-                hdrs['Range'] = f'bytes={start}-{end}'
-                resp = requests.get(
-                    url, headers=hdrs, data=data, stream=True, timeout=30
-                )
-                resp.raise_for_status()
-                with open(dest_path, 'r+b') as f:
-                    f.seek(start)
-                    written = 0
-                    for chunk in resp.iter_content(chunk_size=65536):
-                        if not chunk:
-                            continue
-                        f.write(chunk)
-                        written += len(chunk)
-                        with progress_lock:
-                            progress_by_chunk[index] = written
-                            if on_progress:
-                                on_progress(
-                                    start_byte + sum(progress_by_chunk),
-                                    total_length,
-                                )
-            except Exception as e:
-                errors.append(e)
-
-        with ThreadPoolExecutor(max_workers=len(ranges)) as executor:
-            futures = [
-                executor.submit(_dl_range, i, s, e) for i, (s, e) in enumerate(ranges)
-            ]
-            for f in futures:
-                f.result()
-
-        if errors:
-            raise errors[0]
-
-        return True, total_length
-    except Exception:
-        _stream_logger.exception('stream download failed')
-        return False, 0
-
-
-def _download_stream_single(
-    url: str,
-    dest_path: str,
-    on_progress: Callable[[int, int], None] | None,
-    start_byte: int,
-    request_headers: Dict,
-    data: Optional[Dict],
-) -> tuple[bool, int]:
-    if start_byte > 0:
-        request_headers = request_headers.copy()
-        request_headers['Range'] = f'bytes={start_byte}-'
-
-    downloaded = start_byte
-    total_length = 0
-
-    response = requests.get(
-        url,
-        headers=request_headers,
-        data=data,
-        stream=True,
-        timeout=30,
-    )
-    response.raise_for_status()
-
-    content_length = response.headers.get('content-length')
-    if content_length:
-        total_length = int(content_length) + start_byte
-
-    mode = 'ab' if start_byte > 0 else 'wb'
-    with open(dest_path, mode) as f:
-        for chunk in response.iter_content(chunk_size=65536):
-            if not chunk:
-                continue
-            f.write(chunk)
-            f.flush()
-            downloaded += len(chunk)
-            if on_progress:
-                on_progress(downloaded, total_length)
-    return True, total_length

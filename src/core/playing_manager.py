@@ -33,9 +33,17 @@ from core.audio_player import (
     PatchedAudioSegment as AudioSegment_,
 )
 from core.backend import getBackend
+from core.beat_this import (
+    BeatThisResult,
+    analyzeBeatThis,
+    getBeatThisModel,
+    isBeatThisReady,
+    shutdownBeatThisWorker,
+    warmBeatThisWorker,
+)
 from core.config import cfg
 from core.compute_worker import callCompute
-from core.crossfade import CrossFadeInfo, crossfadeWindow, getCrossfade
+from core.crossfade import BeatGrid, CrossFadeInfo, crossfadeWindow, getCrossfade
 from core.downloader import asyncTask, downloadBytes, throttledProgress
 from core.favorites import scheduleFavoritesSave
 from core.free_threaded_worker import FreeThreadedJsonSender
@@ -145,6 +153,12 @@ class PlayingManager(QObject):
         self._whisper_jobs: dict[tuple[str, str], Future[dict[str, str] | None]] = {}
         self._whisper_generation = 0
         self._whisper_next_song: SongStorable | None = None
+        self._beat_executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix='southside-beat-this'
+        )
+        self._beat_jobs: dict[tuple[str, str], Future[BeatThisResult | None]] = {}
+        self._beat_generation = 0
+        self._beat_result: BeatThisResult | None = None
         self.crossfading = False
         self._play_storable_time: float = timeLib.time()
         self._last_storable: SongStorable | None = None
@@ -163,6 +177,11 @@ class PlayingManager(QObject):
                 daemon=True,
                 name='southside-ft-worker-warmup',
             ).start()
+            threading.Thread(
+                target=self._warmBeatThisWorker,
+                daemon=True,
+                name='southside-beat-this-warmup',
+            ).start()
 
     @property
     def _app(self):
@@ -171,6 +190,10 @@ class PlayingManager(QObject):
     @property
     def _player(self):
         return self.ctx.player if self.ctx is not None else None
+
+    @property
+    def beatThisResult(self) -> BeatThisResult | None:
+        return self._beat_result
 
     @property
     def _mwindow_obj(self):
@@ -489,6 +512,9 @@ class PlayingManager(QObject):
         self._workers_shutdown = True
         self._whisper_generation += 1
         self._whisper_executor.shutdown(wait=False, cancel_futures=True)
+        self._resetBeatThis()
+        self._beat_executor.shutdown(wait=False, cancel_futures=True)
+        shutdownBeatThisWorker()
         self._logger.info('shutting down workers')
         self._play_seq += 1
         self._preload_download_seq += 1
@@ -556,6 +582,14 @@ class PlayingManager(QObject):
 
     def _warmFreeThreadedWorker(self) -> None:
         self._callFreeThreadedWorker('base64_decode', {'data': ''}, timeout=10.0)
+
+    def _warmBeatThisWorker(self) -> None:
+        if self._workers_shutdown:
+            return
+        try:
+            warmBeatThisWorker()
+        except Exception as e:
+            self._logger.debug('Beat This worker warmup failed: %s', e)
 
     def _callFreeThreadedWorker(
         self,
@@ -637,6 +671,7 @@ class PlayingManager(QObject):
             self.current_index = -1
             self.current_song = None
             self.current_song_audio = None
+            self._resetBeatThis()
         event_bus.emit(Events.PLAYLIST_CHANGED)
 
     def refreshRandom(self) -> None:
@@ -659,6 +694,7 @@ class PlayingManager(QObject):
         self._play_seq += 1
         play_seq = self._play_seq
         song = self.current_song
+        self._resetBeatThis()
         player = self._player
         position = player.getPosition() if player is not None else 0.0
         pause_after_load = player.is_paused if player is not None else False
@@ -969,6 +1005,7 @@ class PlayingManager(QObject):
         self.current_song = selection.song
         self.current_song_audio = audio
         self._play_seq += 1
+        self._resetBeatThis()
         boundary = player.beginQueuedTrack(boundary[0], frames, gain, boundary[1])
         self.total_length = player.getLength()
         self._startLyricSong(selection.song)
@@ -983,6 +1020,21 @@ class PlayingManager(QObject):
         )
         self._loadPlaybackImageAsync(selection.song, self._play_seq)
 
+    def refreshCrossfade(self) -> None:
+        player = self._player
+        if (
+            player is None
+            or not cfg.enable_crossfade
+            or not self._preload_triggered
+            or self._preload_download_song_id is not None
+            or self._pending_play_selection is not None
+            or player.getLength() - player.getPosition() <= cfg.crossfade_max_duration
+        ):
+            return
+        self.clearPreload()
+        self._preload_triggered = True
+        self.preloadNextSong()
+
     def _computeCrossfadeInfo(
         self,
         current_audio: AudioSegment_ | None,
@@ -992,6 +1044,7 @@ class PlayingManager(QObject):
         current_duration_seconds: float | None = None,
         current_gain: float = 1.0,
         next_gain: float = 1.0,
+        next_song: SongStorable | None = None,
     ) -> CrossFadeInfo | None:
         if not cfg.enable_crossfade:
             self._logger.info('crossfade skipped -> disabled')
@@ -1017,6 +1070,63 @@ class PlayingManager(QObject):
             current_audio, seconds, tail=True, output_rate=rate
         )
         next_audio = crossfadeWindow(next_audio, seconds, tail=False, output_rate=rate)
+        beat_grids: tuple[BeatGrid, BeatGrid] | None = None
+        song = self.current_song
+        if (
+            cfg.beat_detection_enabled
+            and cfg.crossfade_use_beat_this
+            and cfg.crossfade_tempo_match
+            and self._pending_play_selection is None
+            and song is not None
+            and next_song is not None
+            and (self._beat_result is not None or self._beat_jobs)
+        ):
+            generation = self._beat_generation
+            preload_seq = self._preload_download_seq
+            model = getBeatThisModel().name
+            remaining = duration - self.getDisplayPosition()
+            deadline = timeLib.monotonic() + min(20, max(0, (remaining - 3) / 2))
+
+            def _cancelled() -> bool:
+                return (
+                    self._workers_shutdown
+                    or self._beat_generation != generation
+                    or self._preload_download_seq != preload_seq
+                    or self.current_song is not song
+                    or (song.content_cache_hash or None) != current_song_id
+                    or (next_song.content_cache_hash or None) != next_song_id
+                    or not cfg.beat_detection_enabled
+                    or not cfg.crossfade_use_beat_this
+                    or not cfg.enable_crossfade
+                    or not cfg.crossfade_tempo_match
+                    or timeLib.monotonic() >= deadline
+                )
+
+            try:
+                job = self._beat_jobs.get((model, str(song.id)))
+                current = (
+                    job.result(timeout=max(0, deadline - timeLib.monotonic()))
+                    if job is not None
+                    else self._beat_result
+                )
+                if current is not None and current.model == model and not _cancelled():
+                    following = self._beat_executor.submit(
+                        analyzeBeatThis, next_song, model, _cancelled
+                    ).result(timeout=max(0, deadline - timeLib.monotonic()))
+                    if following is not None and not _cancelled():
+                        beat_grids = (
+                            (current.beats, current.downbeats),
+                            (following.beats, following.downbeats),
+                        )
+            except TimeoutError:
+                self._logger.debug('Beat This timed out, using waveform for crossfade')
+            except Exception:
+                self._logger.debug('Beat This crossfade unavailable', exc_info=True)
+            if (
+                self._preload_download_seq != preload_seq
+                or self.current_song is not song
+            ):
+                return None
         worker_info = self._computeCrossfadeInfoInWorker(
             current_audio,
             next_audio,
@@ -1026,6 +1136,7 @@ class PlayingManager(QObject):
             current_gain,
             next_gain,
             rate,
+            beat_grids=beat_grids,
         )
         if worker_info is not None:
             info = worker_info
@@ -1046,6 +1157,7 @@ class PlayingManager(QObject):
                     current_gain=current_gain,
                     next_gain=next_gain,
                     output_rate=rate,
+                    beat_grids=beat_grids,
                 )
             except Exception as error:
                 self._logger.exception('failed to compute crossfade timing: %s', error)
@@ -1075,6 +1187,8 @@ class PlayingManager(QObject):
         current_gain: float,
         next_gain: float,
         output_rate: int,
+        *,
+        beat_grids: tuple[BeatGrid, BeatGrid] | None = None,
     ) -> CrossFadeInfo | None:
         payload: dict[str, object] = {
             'output_rate': output_rate,
@@ -1093,6 +1207,7 @@ class PlayingManager(QObject):
             'curve': cfg.crossfade_curve,
             'bpm_window': cfg.crossfade_bpm_window,
             'tempo_match': cfg.crossfade_tempo_match,
+            'beat_grids': beat_grids,
             'agc': cfg.crossfade_agc,
             'current_duration_seconds': current_duration_seconds,
             'current_gain': current_gain,
@@ -1236,6 +1351,7 @@ class PlayingManager(QObject):
                     current_duration_seconds=duration,
                     current_gain=current_gain,
                     next_gain=next_gain if next_gain is not None else 1.0,
+                    next_song=selection.song,
                 )
             except Exception:
                 self._logger.exception('failed to prepare streaming crossfade')
@@ -1522,6 +1638,7 @@ class PlayingManager(QObject):
                     next_song_id=next_song.content_cache_hash or None,
                     current_gain=current_gain,
                     next_gain=gain,
+                    next_song=next_song,
                 )
 
                 next_buffer = AudioPlayer.prepareBuffer(audio)
@@ -2315,6 +2432,7 @@ class PlayingManager(QObject):
             event_bus.emit(Events.PLAYLIST_CHANGED)
         self._show_original_lyrics(song_storable)
         self._compute_gain_async(song_storable, gain_audio, play_seq)
+        self._queueBeatThis(song_storable)
         self._download_update_lyrics(song_storable)
 
         event_bus.emit(Events.SONG_CHANGED, song_storable)
@@ -2682,6 +2800,7 @@ class PlayingManager(QObject):
                     song_storable,
                     player.getLength(),
                 )
+                self._queueBeatThis(song_storable)
                 if cfg.whisper_enabled:
                     self._download_update_lyrics(song_storable)
             else:
@@ -2876,6 +2995,7 @@ class PlayingManager(QObject):
         player.setVolume(1.0)
         self.current_song = song_storable
         self.current_song_audio = None
+        self._resetBeatThis()
         self.total_length = self._storableDuration(song_storable)
         self._play_seq += 1
         play_seq = self._play_seq
@@ -3153,6 +3273,12 @@ class PlayingManager(QObject):
     def _queueWhisperLyrics(self, song: SongStorable) -> None:
         if not cfg.whisper_enabled or self._workers_shutdown:
             return
+        if (
+            song is not self.current_song
+            and cfg.beat_detection_enabled
+            and isBeatThisReady(getBeatThisModel().name)
+        ):
+            return
         model_name = getWhisperModel().name
         if not isWhisperReady(model_name) or hasWhisperLyrics(song, model_name):
             return
@@ -3196,8 +3322,22 @@ class PlayingManager(QObject):
                     lyrics,
                 )
 
+        def _transcribe(
+            target: SongStorable,
+            model: str,
+            cancelled: Callable[[], bool],
+            on_update: Callable[[dict[str, str]], None],
+        ) -> dict[str, str] | None:
+            while self._beat_jobs:
+                if cancelled():
+                    return None
+                timeLib.sleep(0.05)
+            if cancelled():
+                return None
+            return transcribeWhisper(target, model, cancelled, on_update)
+
         future = self._whisper_executor.submit(
-            transcribeWhisper, song, model_name, _cancelled, _onUpdate
+            _transcribe, song, model_name, _cancelled, _onUpdate
         )
         self._whisper_jobs[key] = future
 
@@ -3265,6 +3405,130 @@ class PlayingManager(QObject):
             return
         self._lyric_preview_selection = None
         self.refreshLyricPreview()
+
+    def _resetBeatThis(self) -> None:
+        self._beat_generation += 1
+        for future in list(self._beat_jobs.values()):
+            future.cancel()
+        self._beat_jobs.clear()
+        self._beat_result = None
+
+    def updateBeatThis(self) -> None:
+        self._resetBeatThis()
+        if self.current_song is not None:
+            self._queueBeatThis(self.current_song)
+            if cfg.crossfade_use_beat_this and cfg.crossfade_tempo_match:
+                self.refreshCrossfade()
+        elif cfg.beat_detection_enabled and not self._workers_shutdown:
+            threading.Thread(
+                target=self._warmBeatThisWorker,
+                daemon=True,
+                name='southside-beat-this-warmup',
+            ).start()
+
+    def _queueBeatThis(self, song: SongStorable) -> None:
+        if (
+            not cfg.beat_detection_enabled
+            or self._workers_shutdown
+            or self.current_song is not song
+        ):
+            return
+        model_name = getBeatThisModel().name
+        if not isBeatThisReady(model_name):
+            return
+        try:
+            song.getMusicPath()
+        except (FileNotFoundError, PermissionError):
+            return
+        key = (model_name, str(song.id))
+        if key in self._beat_jobs:
+            return
+        generation = self._beat_generation
+        audio_hash = song.content_cache_hash
+
+        def _cancelled() -> bool:
+            return (
+                self._workers_shutdown
+                or generation != self._beat_generation
+                or not cfg.beat_detection_enabled
+                or model_name != getBeatThisModel().name
+                or song.content_cache_hash != audio_hash
+                or self.current_song is not song
+            )
+
+        def _onUpdate(result: BeatThisResult) -> None:
+            if not _cancelled():
+                self._schedule(
+                    self._applyBeatThisPartial,
+                    song,
+                    model_name,
+                    generation,
+                    audio_hash,
+                    result,
+                )
+
+        future = self._beat_executor.submit(
+            analyzeBeatThis, song, model_name, _cancelled, _onUpdate
+        )
+        self._beat_jobs[key] = future
+
+        def _finished(result: Future[BeatThisResult | None]) -> None:
+            if not self._workers_shutdown:
+                self._schedule(
+                    self._finishBeatThis, song, model_name, generation, result
+                )
+
+        future.add_done_callback(_finished)
+
+    def _applyBeatThisPartial(
+        self,
+        song: SongStorable,
+        model_name: str,
+        generation: int,
+        audio_hash: str,
+        result: BeatThisResult,
+    ) -> None:
+        if (
+            self._workers_shutdown
+            or generation != self._beat_generation
+            or not cfg.beat_detection_enabled
+            or model_name != getBeatThisModel().name
+            or song.content_cache_hash != audio_hash
+            or self.current_song is not song
+        ):
+            return
+        self._beat_result = result
+
+    def _finishBeatThis(
+        self,
+        song: SongStorable,
+        model_name: str,
+        generation: int,
+        future: Future[BeatThisResult | None],
+    ) -> None:
+        key = (model_name, str(song.id))
+        if self._beat_jobs.get(key) is future:
+            self._beat_jobs.pop(key)
+        if (
+            self._workers_shutdown
+            or generation != self._beat_generation
+            or not cfg.beat_detection_enabled
+            or model_name != getBeatThisModel().name
+            or self.current_song is not song
+            or future.cancelled()
+        ):
+            return
+        try:
+            result = future.result()
+        except Exception as error:
+            self._logger.exception('Beat This analysis failed for %s', song.name)
+            if self.current_song is song:
+                self._beat_result = None
+                self._emitError('Beat This!', str(error))
+            return
+        if result is None:
+            return
+        self._beat_result = result
 
     def loadMusicFromBase64(self, content_base64: str, gain: float) -> None:
         self.loadMusicFromBytes(self._decodeBase64(content_base64), gain)

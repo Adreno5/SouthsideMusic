@@ -15,13 +15,16 @@ from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QPointF, Qt
 from PySide6.QtGui import QImage, QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QWidget
-from qfluentwidgets import CardWidget
+from qfluentwidgets import CardWidget, fontFamilies, setFontFamilies
 
+from core import theme
 from core.app_context import AppContext
+from core.beat_this import BEAT_THIS_MODELS, getBeatThisModel
 from core.config import Config, _applyConfigJsonObject, _configToJsonObject, cfg
 from core.i18n import setLanguage, tr
 from core.whisper_lyrics import WHISPER_MODELS, getWhisperModel
 from services.events import Events, event_bus
+from views.lyrics_viewer import LyricsViewer
 from views.number_viewer import SettableNumberViewer
 from views.setting_page import SettingPage
 
@@ -43,6 +46,10 @@ class SettingPageTests(unittest.TestCase):
         cfg.lyrics_animation_type = 'physics'
         cfg.whisper_enabled = False
         cfg.whisper_model = 'auto'
+        cfg.beat_detection_enabled = True
+        cfg.beat_this_model = 'auto'
+        cfg.crossfade_tempo_match = True
+        cfg.crossfade_use_beat_this = Config.crossfade_use_beat_this
         self.addCleanup(vars(cfg).update, self.config)
         self.addCleanup(patch.stopall)
         self.save_config = patch('views.setting_page.scheduleConfigSave').start()
@@ -54,6 +61,33 @@ class SettingPageTests(unittest.TestCase):
         )
         patch('views.setting_page.getWhisperHardware', return_value=hardware).start()
         patch('core.whisper_lyrics.getWhisperHardware', return_value=hardware).start()
+        onnx_hardware = SimpleNamespace(
+            runtime_package='onnxruntime',
+            runtime_label='ONNX Runtime CPU',
+            device='cpu',
+            description='Test CPU · 16 GB RAM',
+            ram_gb=16,
+            vram_mb=0,
+            cores=4,
+        )
+        patch(
+            'views.setting_page.getOnnxRuntimeHardware',
+            return_value=onnx_hardware,
+        ).start()
+        patch(
+            'core.beat_this.getOnnxRuntimeHardware',
+            return_value=onnx_hardware,
+        ).start()
+        self.onnx_runtime_ready = patch(
+            'views.setting_page.isOnnxRuntimeReady', return_value=True
+        ).start()
+        self.install_onnx_runtime = patch(
+            'views.setting_page.installOnnxRuntime'
+        ).start()
+        self.beat_ready = patch(
+            'views.setting_page.isBeatThisReady', return_value=False
+        ).start()
+        self.install_beat_this = patch('views.setting_page.installBeatThis').start()
         self.whisper_ready = patch(
             'views.setting_page.isWhisperReady', return_value=False
         ).start()
@@ -121,6 +155,184 @@ class SettingPageTests(unittest.TestCase):
         }
         self.page._refreshWhisperModels()
         self.page._refreshWhisperState()
+
+    def _setBeatReady(self, names: set[str]) -> None:
+        self.page._beat_ready = {
+            model.name: model.name in names for model in BEAT_THIS_MODELS
+        }
+        self.page._refreshBeatThisModels()
+        self.page._refreshBeatThisState()
+
+    def test_font_grid_loads_on_demand_and_searches_without_more_widgets(self) -> None:
+        self.page.search_input.setText('字体')
+        grid = self.page.font_grid
+        self.assertTrue(self._card('setting_page.font').isVisible())
+        self.assertTrue(self.page.font_panel.isHidden())
+        self.assertFalse(grid._families)
+        with patch('views.setting_page.QFontDatabase') as fonts:
+            fonts.families.return_value = [f'Family {i}' for i in range(2000)]
+            self.page.font_button.click()
+            self._app.processEvents()
+            self.assertTrue(grid.isVisible())
+            self.assertGreater(grid._columns, 1)
+            self.assertGreater(grid.verticalScrollBar().maximum(), 0)
+            self.assertLess(len(grid.findChildren(QWidget)), 20)
+            grid.verticalScrollBar().setValue(grid.verticalScrollBar().maximum())
+            self.page.font_search.setText('  FAMILY 1234 ')
+            self.assertEqual(grid._matches, ['Family 1234'])
+            self.assertEqual(grid.verticalScrollBar().value(), 0)
+            self.assertEqual(self.page.search_input.text(), '字体')
+            self.page.font_search.setText('unknown font')
+            self.assertFalse(grid._matches)
+            self.page.font_button.click()
+            self.page.search_input.clear()
+            self.assertTrue(self.page.font_panel.isHidden())
+            self.page.search_input.setText('字体')
+            self.page.font_button.click()
+            fonts.families.assert_called_once()
+
+    def test_font_selection_updates_existing_and_new_controls_and_lyrics(self) -> None:
+        self.addCleanup(self._app.setFont, self._app.font())
+        self.addCleanup(setFontFamilies, fontFamilies())
+        self.addCleanup(vars(cfg).pop, 'ui_font_family', None)
+        with patch('views.lyrics_viewer.event_bus'):
+            viewer = LyricsViewer(self.page.ctx)
+            compact = LyricsViewer(self.page.ctx, compact=True)
+        self.addCleanup(viewer.deleteLater)
+        self.addCleanup(compact.deleteLater)
+        viewer._textWidth('Abc123你好')
+        viewer._yrc_width_cache[1] = ([], [], [])
+        self.assertEqual(viewer.ft.pointSize(), 21)
+        self.assertEqual(compact.ft.pointSize(), 14)
+        title = self.page.app_section.title_l
+        size = title.font().pixelSize()
+        weight = title.font().weight()
+        self.page.search_input.setText('字体')
+        family = 'Test Family'
+        with patch('views.setting_page.QFontDatabase') as fonts:
+            fonts.families.return_value = ['Another', family]
+            self.page.font_button.click()
+            self._app.processEvents()
+        grid = self.page.font_grid
+        QTest.mouseClick(
+            grid.viewport(), Qt.MouseButton.LeftButton, pos=grid._cardRect(1).center()
+        )
+        self._app.processEvents()
+        for font in (
+            self._app.font(),
+            QWidget().font(),
+            title.font(),
+            self.page.language_box.font(),
+            self.page.font_search.font(),
+            self.page.latency_label.ft,
+            viewer.ft,
+            viewer.tft,
+            compact.ft,
+        ):
+            self.assertEqual(font.family(), family)
+        self.assertEqual(fontFamilies()[0], family)
+        self.assertEqual(title.font().pixelSize(), size)
+        self.assertEqual(title.font().weight(), weight)
+        self.assertFalse(viewer._text_width_map)
+        self.assertFalse(viewer._yrc_width_cache)
+        self.assertEqual(self.page.font_button.text(), family)
+        self.assertEqual(_configToJsonObject()['ui_font_family'], family)
+        self.save_config.assert_called_once()
+        with patch('core.theme.QFontDatabase') as database:
+            database.applicationFontFamilies.return_value = ['Default']
+            database.hasFamily.return_value = False
+            theme.loadUiFont(self._app, family)
+            self.assertEqual(self._app.font().family(), 'Default')
+
+    def test_beat_this_section_model_choices_and_install_controls(self) -> None:
+        self.assertEqual(
+            self.page.beat_section.parentWidget().objectName(),
+            'setting_page.group_experimental',
+        )
+        self.assertEqual(
+            [
+                self.page.beat_this_model_box.itemData(index)
+                for index in range(self.page.beat_this_model_box.count())
+            ],
+            ['auto', 'final0', 'small0'],
+        )
+        self.assertTrue(self.page.beat_this_install_button.isEnabled())
+        self.assertFalse(self.page.beat_enabled_box.isEnabled())
+        self.assertFalse(self.page.beat_enabled_box.isChecked())
+        self._setBeatReady({'final0'})
+        final0 = getBeatThisModel('final0')
+        index = self.page.beat_this_model_box.findData('final0')
+        self.assertIn('已安装', self.page.beat_this_model_box.itemText(index))
+        self.page.beat_this_model_box.setCurrentIndex(index)
+        self.assertEqual(cfg.beat_this_model, 'final0')
+        self.assertTrue(self.page.beat_enabled_box.isEnabled())
+        self.assertTrue(self.page.beat_enabled_box.isChecked())
+        self.assertTrue(self.page.beat_this_hardware_label.text())
+        self.assertIn(final0.label, self.page.beat_this_model_info.text())
+        self.assertIn(f'{final0.size_mb} MB', self.page.beat_this_model_info.text())
+        self.assertIn('完整版', self.page.beat_this_model_info.text())
+        self.page.ctx.playing_manager.updateBeatThis.assert_called()
+        small0 = getBeatThisModel('small0')
+        self.page.beat_this_model_box.setCurrentIndex(
+            self.page.beat_this_model_box.findData('small0')
+        )
+        self.assertEqual(cfg.beat_this_model, 'small0')
+        self.assertFalse(self.page.beat_enabled_box.isChecked())
+        self.assertFalse(self.page.beat_enabled_box.isEnabled())
+        self.assertIn(f'{small0.size_mb} MB', self.page.beat_this_model_info.text())
+        self.assertIn('轻量版', self.page.beat_this_model_info.text())
+        self.assertTrue(self.page.beat_this_install_button.isEnabled())
+
+    def test_beat_this_install_uses_selected_model(self) -> None:
+        self.page.beat_this_model_box.setCurrentIndex(
+            self.page.beat_this_model_box.findData('small0')
+        )
+        self.page.beat_this_install_button.click()
+        self.assertFalse(self.page.beat_this_model_box.isEnabled())
+        self.assertFalse(self.page.beat_this_install_button.isEnabled())
+        self.assertFalse(self.page.beat_enabled_box.isEnabled())
+        self.assertFalse(self.page.beat_this_progress_bar.isHidden())
+        self.async_task.assert_called_once()
+        task = self.async_task.call_args.args[0]
+        task()
+        self.assertEqual(self.install_beat_this.call_args.args[0], 'small0')
+        self.assertTrue(callable(self.install_beat_this.call_args.args[1]))
+
+    def test_beat_this_progress_translates_backend_stages(self) -> None:
+        self.page.beat_this_install_button.click()
+        self.page.beatThisInstallProgress.emit('Downloading Beat This model', 0.5)
+        self._app.processEvents()
+        self.assertEqual(self.page.beat_this_progress_bar.value(), 500)
+        self.assertIn(
+            '正在下载 Beat This 模型', self.page.beat_this_status_label.text()
+        )
+        self.page.beatThisInstallProgress.emit(
+            'Installing ONNX Runtime and ONNX ASR', 0.25
+        )
+        self._app.processEvents()
+        self.assertIn('ONNX Runtime', self.page.beat_this_status_label.text())
+
+    def test_onnx_runtime_section_is_independent(self) -> None:
+        self.assertIn(self.page.onnx_runtime_section, self.page._sections)
+        self.assertEqual(
+            self.page.onnx_runtime_section.parentWidget().objectName(),
+            'setting_page.group_experimental',
+        )
+        self.assertIn('ONNX Runtime CPU', self.page.onnx_runtime_runtime_label.text())
+        self.assertIn('已就绪', self.page.onnx_runtime_status_label.text())
+        self.assertFalse(self.page.onnx_runtime_install_button.isEnabled())
+        self.onnx_runtime_ready.return_value = False
+        self.page._onnx_runtime_ready = False
+        self.page._installOnnxRuntime()
+        self.assertFalse(self.page.onnx_runtime_progress_bar.isHidden())
+        self.async_task.assert_called_once()
+        task = self.async_task.call_args.args[0]
+        task()
+        self.assertEqual(self.install_onnx_runtime.call_count, 1)
+        self.page._onOnnxRuntimeInstallProgress(
+            'Installing ONNX Runtime and ONNX ASR', 0.4
+        )
+        self.assertIn('40%', self.page.onnx_runtime_status_label.text())
 
     def test_whisper_config_defaults_and_serialization(self) -> None:
         self.assertFalse(Config.whisper_enabled)
@@ -521,6 +733,30 @@ class SettingPageTests(unittest.TestCase):
         group = cast(QWidget, section.parentWidget())
         self.assertEqual(group.objectName(), 'setting_page.group_experimental')
         self.assertNotEqual(group, self.page.options_widget)
+
+    def test_crossfade_beat_this_defaults_on_and_saves_independently(self) -> None:
+        self.page.search_input.setText('节拍对齐')
+        card = self._card('setting_page.crossfade_use_beat_this')
+        self.assertTrue(card.isVisible())
+        box = card._llm_setting_widget
+        self.assertEqual(box.text(), '使用 Beat This! 输出进行节拍对齐')
+        self.assertTrue(box.isChecked())
+        self.save_config.reset_mock()
+        box.click()
+        self.save_config.assert_called_once()
+        self.page.ctx.playing_manager.refreshCrossfade.assert_called_once()
+        self.assertFalse(_configToJsonObject()['crossfade_use_beat_this'])
+        self.assertTrue(cfg.beat_detection_enabled)
+        self.assertTrue(cfg.crossfade_tempo_match)
+        self._recreatePage()
+        box = self._card('setting_page.crossfade_use_beat_this')._llm_setting_widget
+        self.assertFalse(box.isChecked())
+        tempo = self._card('setting_page.crossfade_tempo_match')._llm_setting_widget
+        tempo.click()
+        self.assertFalse(box.isEnabled())
+        tempo.click()
+        self.assertTrue(box.isEnabled())
+        self.assertFalse(box.isChecked())
 
     def test_crossfade_legacy_key_matching_is_ignored(self) -> None:
         _applyConfigJsonObject({'crossfade_key_match': True})

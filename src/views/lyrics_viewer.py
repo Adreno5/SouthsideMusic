@@ -7,12 +7,10 @@ from bisect import bisect_left, bisect_right
 from typing import cast, override
 
 import numpy as np
-from PySide6.QtCore import QEvent, QPointF, QRectF
+from PySide6.QtCore import QEvent, QRectF
 from PySide6.QtGui import (
     QColor,
     QEnterEvent,
-    QFont,
-    QFontDatabase,
     QFontMetricsF,
     QLinearGradient,
     QMouseEvent,
@@ -25,12 +23,12 @@ from PySide6.QtOpenGLWidgets import QOpenGLWidget
 
 from core import theme
 from core.app_context import AppContext
+from core.beat_effects import backgroundFlashAmount, flashWhite
 from core.color import mixColor
 from core.downloader import asyncTask
 from core.lyrics import LyricInfo, YRCLyricInfo
 from core.qt_utils import toQtInt
 from core.smooth import EaseOutTimer, SScrollTimer
-from core.time_format import float2time
 from services.events import Events, event_bus
 
 _HORIZONTAL_SCROLL_MARGIN = 12.0
@@ -81,45 +79,17 @@ class LyricsViewer(QOpenGLWidget):
         self.clip_w_timer = EaseOutTimer(0.09, 2)
 
         self._compact = compact
-        self.ft = QFont(ctx.harmony_font_family, ft_size or (14 if compact else 24))
-        if not compact:
-            self.ft.setFamilies([
-                'Georgia',
-                'Noto Serif',
-                'Songti SC',
-                'Noto Serif CJK SC',
-                'Source Han Serif SC',
-                'SimSun',
-                ctx.harmony_font_family,
-            ])
-            self.ft.setStyleHint(QFont.StyleHint.Serif)
-        self.font_height = QFontMetricsF(self.ft).height()
-        self.metri = QFontMetricsF(self.ft)
-
-        self.tft = QFont(
-            ctx.harmony_font_family, transft_size or (10 if compact else 11)
-        )
-        self.theight = QFontMetricsF(self.tft).height()
-        self.tmetri = QFontMetricsF(self.tft)
-
-        self.db_ft = QFont(ctx.harmony_font_family, 10)
-        self._time_font = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
-        self._time_font.setPointSize(9)
-        self._time_metrics = QFontMetricsF(self._time_font)
+        self._primary_size = ft_size or (14 if compact else 21)
+        self._translation_size = transft_size or (10 if compact else 11)
         self._ink = QColor()
-        self._accent = QColor()
 
         self.selecting: bool = False
-        self.hovering_lyric: LyricInfo | YRCLyricInfo | None = None
-        self.mouse_pos: QPointF | None = None
         self.last_wheel: float = time.time()
 
         self.x_pad: float = 0
         self.draw_x_offset: float = 0
 
         self.last_draw: int = time.perf_counter_ns()
-
-        self.setMouseTracking(True)
 
         self._translation_lookup_key: tuple[int, int] | None = None
         self._translation_by_time: dict[int, str] = {}
@@ -159,32 +129,42 @@ class LyricsViewer(QOpenGLWidget):
         self._last_layout_ns = time.perf_counter_ns()
         self._last_paint_state: tuple[object, ...] = ()
 
-        self.beat_flash_timer = EaseOutTimer(0.6, 2)
-        self.beat_flash_timer.target_value = 0
-
         self.last_lyric: YRCLyricInfo | LyricInfo | None = None
 
         self.scroller = SScrollTimer()
 
+        self._updateFonts()
+        self._app.fontChanged.connect(self._updateFonts)
         event_bus.subscribe(Events.REPAINT, self._onRepaintTick)
         event_bus.subscribe(Events.PLAY_STORABLE, lambda _: self.prewarmFontMetrics())
-        event_bus.subscribe(Events.BEAT_POINT, self._onBeatPoint)
         event_bus.subscribe(
             Events.LYRICS_SCROLLING_DURATION_CHANGED,
             lambda v: setattr(self.scroller, 'duration', int(v)),
         )
 
-    def _onBeatPoint(self):
-        if not self.ctx.config.beat_detection_visual_lyrics:
-            return
-        self.beat_flash_timer.current_value = 1
+    def _updateFonts(self) -> None:
+        self.ft = theme.uiFont(self._primary_size)
+        self.tft = theme.uiFont(self._translation_size)
+        self.db_ft = theme.uiFont(10)
+        self.metri = QFontMetricsF(self.ft)
+        self.tmetri = QFontMetricsF(self.tft)
+        self.font_height = self.metri.height()
+        self.theight = self.tmetri.height()
+        self._text_width_map = {}
+        self._yrc_width_cache.clear()
+        self.clip_w_timer.reset()
+        self.x_scroll_timer.reset()
+        self.draw_x_offset = 0.0
+        self.update()
 
-    def prewarmFontMetrics(self):
+    def prewarmFontMetrics(self) -> None:
         self._text_width_map.clear()
         asyncTask(self._doPrewarm, (), self)
 
-    def _doPrewarm(self):
+    def _doPrewarm(self) -> None:
         time.sleep(2)
+        widths = self._text_width_map
+        metrics = self.metri
         all_texts: set[str] = set()
         for line in self._mgr.parsed:
             all_texts.add(line.content)
@@ -195,7 +175,7 @@ class LyricsViewer(QOpenGLWidget):
             for char in line.chars:
                 all_texts.add(char.char)
         for text in all_texts:
-            self._text_width_map[text] = self.metri.horizontalAdvance(text)
+            widths[text] = metrics.horizontalAdvance(text)
 
     def _onRepaintTick(self, multiple_factor: float = 1.0) -> None:
         if not self.isVisible():
@@ -212,12 +192,10 @@ class LyricsViewer(QOpenGLWidget):
             round(self.draw_x_offset, 3),
             round(self.translation_timer.current_value, 3),
             round(self.clip_w_timer.current_value, 3),
-            round(self.beat_flash_timer.current_value, 3),
             tuple(
                 (i, int(timer.current_value)) for i, timer in self._line_alphas.items()
             ),
             self.size(),
-            self.mouse_pos,
             self.selecting,
             self._ink.rgba(),
             self.ctx.debugging,
@@ -226,6 +204,7 @@ class LyricsViewer(QOpenGLWidget):
             self.ctx.main_window.song_theme.rgba()
             if self.ctx.main_window and self.ctx.main_window.song_theme
             else 0,
+            backgroundFlashAmount(self.ctx) > 0.0,
         )
         if self.ctx.player.isPlaying() or state != self._last_paint_state:
             self.update()
@@ -258,13 +237,10 @@ class LyricsViewer(QOpenGLWidget):
                 + 0.0722 * background.blue()
             ) > 145
             self._ink = QColor('#201d19' if light_paper else '#fff8e9')
-            dye = self._mwindow.song_theme if self._mwindow else None
-            self._accent = mixColor(dye or QColor('#c98748'), self._ink, 0.42)
-            self.x_pad = min(110.0, max(12.0, self.width() * 0.16))
+            self.x_pad = min(32.0, max(12.0, self.width() * 0.05))
         position = self._viewPosition()
         lines, current_index, use_yrc = self._lyricsForPosition(position)
         if not lines:
-            self.hovering_lyric = None
             self._view_position = position
             self._view_lines = []
             self._view_current_index = -1
@@ -805,7 +781,7 @@ class LyricsViewer(QOpenGLWidget):
         if is_current and self.ctx.debugging:
             color = QColor(0, 255, 0)
         base_color = QColor(color)
-        base_color.setAlpha(90 + int(30 * self.beat_flash_timer.current_value))
+        base_color.setAlpha(90)
         has_yrc = bool(
             is_current
             and self._view_use_yrc
@@ -827,19 +803,11 @@ class LyricsViewer(QOpenGLWidget):
             self.current_index = index
             self.yrc_current_ratio = ratio
             if self._compact:
-                color.setAlpha(200 + int(55 * self.beat_flash_timer.current_value))
+                color.setAlpha(200)
             else:
                 base_color.setAlpha(145)
         elif self._compact:
-            beat_alpha = 55 if is_current else 10
-            color.setAlpha(
-                max(
-                    0,
-                    color.alpha()
-                    - beat_alpha
-                    + int(beat_alpha * self.beat_flash_timer.current_value),
-                )
-            )
+            color.setAlpha(max(0, color.alpha() - (55 if is_current else 10)))
         translation = (
             self._translationTextForLine(line, self._view_use_yrc)
             if self._shouldDrawTranslationForLine(line, self._view_use_yrc, is_current)
@@ -916,10 +884,6 @@ class LyricsViewer(QOpenGLWidget):
             'lines': [self._renderLinePayload(i) for i in self._shown_lines],
         }
 
-    def mouseMoveEvent(self, event: QMouseEvent) -> None:
-        self.mouse_pos = event.position()
-        return super().mouseMoveEvent(event)
-
     def _backgroundColor(self) -> QColor:
         background = getattr(self.parentWidget(), 'bg_color', None)
         if background is None:
@@ -940,9 +904,11 @@ class LyricsViewer(QOpenGLWidget):
         painter = QPainter(self)
         try:
             background = self._backgroundColor()
+            flash = backgroundFlashAmount(self.ctx)
+            if flash > 0.0:
+                background = flashWhite(background, flash)
             painter.fillRect(self.rect(), background)
             self._paintLyrics(painter)
-            self._paintMargin(painter)
             if self._shown_lines and self.height() > 0:
                 edge = min(0.095, self.font_height / self.height())
                 transparent = QColor(background)
@@ -968,76 +934,6 @@ class LyricsViewer(QOpenGLWidget):
             return -1
         return index
 
-    def _paintMargin(self, painter: QPainter) -> None:
-        painter.setFont(self._time_font)
-        right = self.x_pad - 12
-        for index in self._shown_lines:
-            line = self._view_lines[index]
-            if not line.content.strip():
-                continue
-            baseline = self._view_top_offset + self._view_y_offsets[index]
-            y = baseline - self.metri.capHeight() * 0.45
-            active = index == self._view_current_index
-            hovered = line is self.hovering_lyric
-            if not active and not hovered:
-                tick = QColor(self._ink)
-                tick.setAlpha(54)
-                painter.fillRect(QRectF(right - 5, y, 5, 1), tick)
-                continue
-            color = self._accent if active else self._ink
-            info = float2time(line.song_time if self._usesHandoff() else line.time)
-            label = f'{info.minutes:02d}:{info.seconds:02d}'
-            left = right - max(
-                self._time_metrics.horizontalAdvance(label), self.x_pad * 0.62
-            )
-            if left < 4:
-                painter.fillRect(QRectF(max(1.0, right - 7), y - 1, 7, 2), color)
-                continue
-            painter.setPen(color)
-            painter.drawText(QPointF(left, y - 3), label)
-            width = right - left
-            quiet = QColor(color)
-            quiet.setAlpha(72)
-            y += 4
-            if (
-                active
-                and isinstance(line, YRCLyricInfo)
-                and line.chars
-                and line.duration > 0
-            ):
-                for word in line.chars:
-                    start = max(0.0, min(1.0, (word.start - line.time) / line.duration))
-                    end = max(
-                        start,
-                        min(
-                            1.0,
-                            (word.start + word.duration - line.time) / line.duration,
-                        ),
-                    )
-                    sounding = (
-                        word.start <= self._view_position < word.start + word.duration
-                    )
-                    height = (
-                        5.0 + 2 * self.beat_flash_timer.current_value
-                        if sounding
-                        else 1.5
-                    )
-                    painter.fillRect(
-                        QRectF(
-                            left + start * width,
-                            y - height,
-                            max(0.8, (end - start) * width - 1),
-                            height,
-                        ),
-                        color if self._view_position >= word.start else quiet,
-                    )
-            elif active:
-                progress = self._linePlaybackProgress(
-                    self._view_lines, index, self._view_position
-                )
-                painter.fillRect(QRectF(left, y, width, 1), quiet)
-                painter.fillRect(QRectF(left, y - 1, width * progress, 2), color)
-
     def _paintLyrics(self, painter: QPainter) -> None:
         if not self.isVisible():
             return
@@ -1049,11 +945,6 @@ class LyricsViewer(QOpenGLWidget):
             QPainter.RenderHint.Antialiasing | QPainter.RenderHint.TextAntialiasing
         )
         painter.setFont(self.ft)
-        self.hovering_lyric = None
-        if self.mouse_pos is not None:
-            hovered = self._lineIndexAt(self.mouse_pos.y())
-            if hovered >= 0:
-                self.hovering_lyric = lines[hovered]
         painter.save()
         if not self._compact:
             painter.setClipRect(
@@ -1171,15 +1062,12 @@ class LyricsViewer(QOpenGLWidget):
         return super().enterEvent(event)
 
     def leaveEvent(self, event: QEvent) -> None:
-        self.mouse_pos = None
         self.selecting = False
-        self.hovering_lyric = None
         self.hovering = False
         return super().leaveEvent(event)
 
     def wheelEvent(self, event: QWheelEvent) -> None:
         self.selecting = True
-        self.mouse_pos = event.position()
         delta = event.pixelDelta().y() or event.angleDelta().y()
         if self.ctx.config.lyrics_animation_type == 'scrolling':
             self.scroller.scrollValue(delta)
@@ -1204,6 +1092,4 @@ class LyricsViewer(QOpenGLWidget):
             else:
                 self._player.setPosition(line.time)
             self.selecting = False
-            self.hovering_lyric = None
-            self.mouse_pos = None
         return super().mousePressEvent(event)

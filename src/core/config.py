@@ -108,18 +108,16 @@ class Config:
     fft_size: int = 4096
 
     beat_detection_enabled: bool = True
-    beat_detection_sensitivity: float = 1.0
-    beat_detection_smoothing: float = 0.35
-    beat_detection_hop_seconds: float = 0.01
-    beat_detection_min_interval: float = 0.18
-    beat_detection_low_hz: int = 40
-    beat_detection_high_hz: int = 180
-    beat_detection_point_threshold: float = 0.25
-    beat_detection_visual_flash: bool = True
-    beat_detection_visual_lyrics: bool = True
+    beat_this_model: str = 'auto'
+    beat_effect_bg_flash_enabled: bool = True
+    beat_effect_bg_flash_intensity: float = 0.4
 
     whisper_enabled: bool = False
     whisper_model: str = 'auto'
+    local_lyrics_enabled: bool = False
+    local_lyrics_provider: Literal['whisper', 'qwen3_asr'] = 'whisper'
+    local_lyrics_whisper_model: str = 'auto'
+    local_lyrics_qwen_model: str = 'auto'
 
     target_lufs: int = -16
 
@@ -140,6 +138,7 @@ class Config:
     crossfade_curve: str = 'smart'
     crossfade_max_duration: float = 24.0
     crossfade_tempo_match: bool = True
+    crossfade_use_beat_this: bool = True
     crossfade_bpm_window: int = 15
     crossfade_agc: bool = True
 
@@ -431,8 +430,40 @@ def _normalizeEQBands(value: Any) -> list[tuple[float, float]]:
 def _applyConfigJsonObject(data: dict[str, Any]) -> None:
     data['debug_mode'] = data.get('debug_mode') is True
     data.pop('animation_speed', None)
+    for key in (
+        'beat_detection_sensitivity',
+        'beat_detection_smoothing',
+        'beat_detection_hop_seconds',
+        'beat_detection_min_interval',
+        'beat_detection_low_hz',
+        'beat_detection_high_hz',
+        'beat_detection_point_threshold',
+        'beat_detection_visual_flash',
+        'beat_detection_visual_lyrics',
+    ):
+        data.pop(key, None)
     if data.get('language') not in ('en_US', 'zh_CN'):
         data.pop('language', None)
+    if not isinstance(data.get('ui_font_family'), str):
+        data['ui_font_family'] = ''
+    data['beat_effect_bg_flash_enabled'] = bool(
+        data.get(
+            'beat_effect_bg_flash_enabled',
+            Config.beat_effect_bg_flash_enabled,
+        )
+    )
+    try:
+        flash_intensity = float(
+            data.get(
+                'beat_effect_bg_flash_intensity',
+                Config.beat_effect_bg_flash_intensity,
+            )
+        )
+    except (TypeError, ValueError):
+        flash_intensity = Config.beat_effect_bg_flash_intensity
+    if not math.isfinite(flash_intensity):
+        flash_intensity = Config.beat_effect_bg_flash_intensity
+    data['beat_effect_bg_flash_intensity'] = max(0.0, min(1.0, flash_intensity))
 
     if 'setting_section_expanded' in data:
         section_expanded = data.get('setting_section_expanded')

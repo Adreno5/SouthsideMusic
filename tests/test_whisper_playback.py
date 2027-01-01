@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import sys
+import threading
+import time
 import unittest
 from concurrent.futures import Future
 from pathlib import Path
@@ -35,6 +37,9 @@ class WhisperPlaybackTests(unittest.TestCase):
         self.future: Future[dict[str, str] | None] = Future()
         self.executor.submit.return_value = self.future
         patch('core.playing_manager.isWhisperReady', return_value=True).start()
+        self.beat_ready = patch(
+            'core.playing_manager.isBeatThisReady', return_value=False
+        ).start()
         self.cached = patch(
             'core.playing_manager.hasWhisperLyrics', return_value=False
         ).start()
@@ -115,6 +120,36 @@ class WhisperPlaybackTests(unittest.TestCase):
         self.cached.side_effect = lambda song, model: song is self.song
         self.manager._queueWhisperLyrics(self.next_song)
         self.executor.submit.assert_called_once()
+
+    def test_next_song_prefetch_skipped_while_beat_detection_ready(self) -> None:
+        self.beat_ready.return_value = True
+        self.cached.side_effect = lambda song, model: song is self.song
+        with patch.object(self.manager, 'getNextSong', return_value=self.next_song):
+            self.manager.refreshLyricPreview()
+        self.executor.submit.assert_not_called()
+        self.manager._queueWhisperLyrics(self.next_song)
+        self.executor.submit.assert_not_called()
+
+    def test_lyrics_recognition_waits_for_beat_analysis(self) -> None:
+        self.manager._beat_jobs[('final0', str(self.song.id))] = MagicMock()
+        self.manager._queueWhisperLyrics(self.song)
+        self.executor.submit.assert_called_once()
+        runner = self.executor.submit.call_args.args[0]
+        with patch(
+            'core.playing_manager.transcribeWhisper', return_value={'lyric': 'x'}
+        ) as transcribe:
+            thread = threading.Thread(
+                target=runner,
+                args=self.executor.submit.call_args.args[1:5],
+            )
+            thread.start()
+            time.sleep(0.15)
+            transcribe.assert_not_called()
+            self.manager._beat_jobs.clear()
+            thread.join(2.0)
+            self.assertFalse(thread.is_alive())
+            transcribe.assert_called_once()
+            self.assertEqual(transcribe.call_args.args[:2], (self.song, 'tiny'))
 
     def test_revised_and_retracted_yrc_updates_the_playing_lyrics(self) -> None:
         lyrics_manager = LyricManager()

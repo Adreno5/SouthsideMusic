@@ -286,6 +286,7 @@ def _crossfade(payload: dict[str, Any]) -> dict[str, Any]:
         curve=str(payload.get('curve', 'equal_power')),
         bpm_window=round(float(payload.get('bpm_window', 15))),
         tempo_match=bool(payload.get('tempo_match', True)),
+        beat_grids=payload.get('beat_grids'),
         agc=bool(payload.get('agc', True)),
         current_duration_seconds=payload.get('current_duration_seconds'),
         current_gain=float(payload.get('current_gain', 1.0)),

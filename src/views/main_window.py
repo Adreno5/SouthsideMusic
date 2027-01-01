@@ -22,7 +22,7 @@ from PySide6.QtCore import (
     QSize,
     QTimer,
 )
-from PySide6.QtGui import QFont, QIcon, Qt
+from PySide6.QtGui import QIcon, Qt
 from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
@@ -44,6 +44,7 @@ from qfluentwidgets import InfoBar
 from qfluentwidgets.window.fluent_window import FluentWindowBase
 
 from core.models import CloudFolderInfo, LocalFolderInfo, SongInfo, SongStorable
+from core.beat_effects import backgroundFlashAmount, flashWhite
 from core.color import mixColor
 from core.config import cfg
 from core.favorites import favorites_manager, scheduleFavoritesSave
@@ -136,7 +137,6 @@ class MainWindow(FluentWindowBase):
         self.loading_inter: bool = False
         self.loading_progressing: bool = False
         self.loading_progress: float = 0
-        self.loading_ft = QFont(ctx.harmony_font_family)
 
         contents_layout.setContentsMargins(0, 48, 0, 0)
 
@@ -193,7 +193,7 @@ class MainWindow(FluentWindowBase):
         self.llm_viewer_panel = LLMViewerPanel(ctx, self)
         self.hBoxLayout.addWidget(self.llm_viewer_panel, 0)
 
-        self.search_input = SearchLineEdit(self, ctx.harmony_font_family)
+        self.search_input = SearchLineEdit(self, self.font().family())
         self.search_input.returnPressed.connect(self.search)
         self.search_input.setParent(self)
         self.search_input.setFixedHeight(self.titleBar.height() - 15)
@@ -210,6 +210,7 @@ class MainWindow(FluentWindowBase):
         self.connected = False
         self._account_refresh_seq = 0
         self._repaint_interval = 0.0
+        self._last_beat_flash = 0.0
         self._paint_brush_key: tuple[object, ...] = ()
         self._paint_brush = QColor(0, 0, 0)
 
@@ -315,6 +316,10 @@ class MainWindow(FluentWindowBase):
         if interval != self._repaint_interval:
             self._repaint_interval = interval
             event_bus.emit(Events.REPAINT_EVENT_INTERVAL, interval)
+        flash = backgroundFlashAmount(self.ctx)
+        if flash > 0.0 or self._last_beat_flash > 0.0:
+            self._last_beat_flash = flash
+            self.update()
 
     def mousePressEvent(self, e):
         self.last_action = time.time()
@@ -881,7 +886,6 @@ class MainWindow(FluentWindowBase):
 
         painter = QPainter(self)
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setFont(self.loading_ft)
         brush_key = (
             theme.isDark(),
             self.song_theme.rgba(),
@@ -899,6 +903,8 @@ class MainWindow(FluentWindowBase):
                 ),
                 0.4,
             )
-        painter.setBrush(self._paint_brush)
+        painter.setBrush(
+            flashWhite(self._paint_brush, backgroundFlashAmount(self.ctx))
+        )
         painter.drawRect(self.rect())
         painter.end()

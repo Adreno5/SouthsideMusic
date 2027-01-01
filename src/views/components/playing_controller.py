@@ -309,6 +309,7 @@ class PlayingController(QOpenGLWidget):
         self._fft_centers = np.empty(0)
         self._fft_active = False
         self._fft_path_state: tuple[object, ...] = ()
+        self._fft_path_built_at = 0.0
         self._layout_dirty = True
         self._layout_width = -1
         self._layout_text_width = 0
@@ -404,14 +405,8 @@ class PlayingController(QOpenGLWidget):
         event_bus.subscribe(Events.PLAYBACK_IMAGE_LOADED, self._onPlaybackImageLoaded)
 
         self.bar_alpha_timer = EaseOutTimer(0.3, 2)
-        self.beat_flash_timer = EaseOutTimer(0.6, 2)
-        self.beat_flash_timer.target_value = 1
         self.bar_alpha_timer.target_value = 1
         self.tip_handler = TranslationHandler()
-
-        self.draw_x_acc = 0.0
-        self.last_x_acc = 0.0
-        self.draw_x_acc_timer = EaseOutTimer(0.1, 2)
 
         self.setMouseTracking(True)
 
@@ -419,7 +414,6 @@ class PlayingController(QOpenGLWidget):
         event_bus.subscribe(Events.SONG_CHANGED, self._updateDatas)
         event_bus.subscribe(Events.POST_THEME_CHANGED, self._updateDatas)
         event_bus.subscribe(Events.BACKGROUND_RATIO_CHANGED, self._updateDatas)
-        event_bus.subscribe(Events.BEAT_POINT, self._onBeatPoint)
         self._finishInitSubscriptions()
 
     def _finishInitSubscriptions(self) -> None:
@@ -539,7 +533,6 @@ class PlayingController(QOpenGLWidget):
         return super().eventFilter(obj, event)
 
     def _onRepaintTick(self, multiple_factor: float = 1) -> None:
-        self._updateXAcc()
         self.progress_bar_height = 8 + int(14 * self.progress_expand.current_value)
         progress_left = self._progressLeft()
         factor = progress_left / 52
@@ -594,21 +587,6 @@ class PlayingController(QOpenGLWidget):
         else:
             self._updateFFTAndRepaint(multiple_factor)
             self._updateLyric(multiple_factor)
-        self.draw_x_acc = self.draw_x_acc_timer.current_value
-
-    def _updateXAcc(self) -> None:
-        draw_x = self._draw_current_x
-        if not self.ctx.player.isPlaying():
-            self.draw_x_acc_timer.target_value = 0
-            return
-        if self.seeking:
-            if self.last_x_acc > draw_x:
-                self.draw_x_acc_timer.target_value = 1
-            elif self.last_x_acc < draw_x:
-                self.draw_x_acc_timer.target_value = -1
-        else:
-            self.draw_x_acc_timer.target_value = -0.11
-        self.last_x_acc = draw_x
 
     def updateFFTData(self, freqs: np.ndarray, magnitudes: np.ndarray) -> None:
         if len(magnitudes) != len(self.smoothed_magnitudes):
@@ -872,7 +850,10 @@ class PlayingController(QOpenGLWidget):
         progress_left = self._progressLeft()
         self._draw_progress_left = progress_left
         path_state = (progress_left, self.width(), self._draw_fft, self._fft_active)
-        rebuild_path = self._fft_active or path_state != self._fft_path_state
+        now = time.perf_counter()
+        rebuild_path = path_state != self._fft_path_state or (
+            self._fft_active and now - self._fft_path_built_at >= 1.0 / 60.0
+        )
         if self.isVisible() and rebuild_path:
             self._fft_path = QPainterPath(QPointF(progress_left, 0))
         if self._draw_fft and self.isVisible() and rebuild_path:
@@ -884,6 +865,7 @@ class PlayingController(QOpenGLWidget):
                 x = progress_left + (i + 1) / total * fft_width
                 self._fft_path.lineTo(x, float(magnitude) * fft_multiple + 3.5)
             self._fft_path.lineTo(QPointF(self.width(), 0))
+            self._fft_path_built_at = now
         if self.isVisible():
             self._fft_path_state = path_state
         progress_width = self.width() - progress_left
@@ -939,7 +921,6 @@ class PlayingController(QOpenGLWidget):
             self._draw_fft,
             self._fft_active,
             round(self.bar_alpha_timer.current_value, 3),
-            round(self.beat_flash_timer.current_value, 3),
             self.bg_color.rgba(),
             self.size(),
             self.ctx.playing_manager.crossfading,
@@ -1336,50 +1317,6 @@ class PlayingController(QOpenGLWidget):
                 0,
             )
 
-        flash = self.beat_flash_timer.current_value
-        theme_color = self.ctx.main_window.song_theme
-        if flash > 0 and theme_color:
-            expand_offset = int((self.progress_bar_height - 8) / 2)
-            width = self.width() * 0.1
-            gradient = QLinearGradient(
-                self._draw_current_x - width + expand_offset,
-                0,
-                self._draw_current_x + 5 + expand_offset,
-                0,
-            )
-            gradient.setColorAt(0, QColor(255, 255, 255, 0))
-            mixed = mixColor(
-                QColor(255, 255, 255), theme_color, 1 - (flash * 0.5 + 0.1)
-            )
-            gradient.setColorAt(1, mixed)
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(gradient)
-            painter.drawRect(
-                QRectF(
-                    self._draw_current_x - width + expand_offset,
-                    -self.progress_bar_height / 2,
-                    width + 5 + expand_offset,
-                    self.progress_bar_height,
-                )
-            )
-            offset = max(
-                -self.width() * 0.05, min(self.width() * 0.05, self.draw_x_acc * 100)
-            )
-            gradient = QLinearGradient(
-                self._draw_current_x + 5 + expand_offset,
-                0,
-                self._draw_current_x + offset + 5 + expand_offset,
-                0,
-            )
-            gradient.setColorAt(0, mixed)
-            gradient.setColorAt(1, QColor(mixed.red(), mixed.green(), mixed.blue(), 0))
-            painter.setBrush(gradient)
-            rect_left = min(self._draw_current_x, self._draw_current_x + offset) + 5
-            rect_width = abs(offset)
-            painter.drawRect(
-                QRectF(rect_left + expand_offset, 0, rect_width, self.height())
-            )
-
         if self.progress_expand.current_value > 0:
             i = float2time(
                 self._seek_position if self.seeking else self.ctx.player.getPosition()
@@ -1409,8 +1346,3 @@ class PlayingController(QOpenGLWidget):
             painter.restore()
 
         painter.end()
-
-    def _onBeatPoint(self) -> None:
-        if not cfg.beat_detection_visual_flash:
-            return
-        self.beat_flash_timer.current_value = 0

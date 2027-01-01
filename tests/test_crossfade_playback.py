@@ -71,6 +71,7 @@ def checkQualitySync(max_br: int, stale: bool = False) -> None:
         manager._startLyricSong = Mock()
         manager.refreshLyricPreview = Mock()
         manager._compute_gain_async = Mock()
+        manager._queueBeatThis = Mock()
         manager._download_update_lyrics = Mock()
         manager._playDownloadingStorable = Mock()
         manager.preloadNextSong = Mock()
@@ -112,6 +113,7 @@ def checkQualitySync(max_br: int, stale: bool = False) -> None:
             stream.start()
             manager.onPlayerPositionChanged(player.getPosition())
             assert manager.crossfading
+            manager._queueBeatThis.assert_called_once_with(selection.song)
             timeline = player._timeline
             play_seq = manager._play_seq
             emit.reset_mock()

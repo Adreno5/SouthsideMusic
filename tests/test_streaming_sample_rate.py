@@ -152,6 +152,7 @@ def checkStreaming(
             _loadPlaybackImage=Mock(),
             _loadPlaybackImageAsync=Mock(),
             _finishPlaybackLoad=Mock(),
+            _queueBeatThis=Mock(),
             _emitError=Mock(),
         )
 

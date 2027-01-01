@@ -1,10 +1,13 @@
+import math
 import os
 import time
+from bisect import bisect_left, bisect_right
 from collections import deque
 from typing import override
 
+import numpy as np
 import psutil
-from PySide6.QtCore import QPoint, QRect
+from PySide6.QtCore import QPoint, QPointF, QRect, QRectF
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -23,6 +26,7 @@ from PySide6.QtWidgets import QWidget
 
 from core import theme
 from core.app_context import AppContext
+from core.config import cfg
 from core.downloader import asyncTask
 from core.lyric_video_export import (
     lyricVideoExportDebugInfo,
@@ -61,6 +65,12 @@ class DebugOverlay(QOpenGLWidget):
         self.setMinimumSize(420, 360)
 
         self.mem_datas: dict[str, deque[int]] = {}
+        self.noise_datas: deque[tuple[float, float]] = deque(maxlen=200)
+        self._noise_entropy = 0.0
+        self._noise_value = 0.0
+        player = getattr(ctx, 'player', None)
+        if player is not None:
+            player.fftDataReady.connect(self._onFFTData)
         self._ticks_active = False
         self.total_mem = psutil.virtual_memory().total
         self.mmax_value: EaseOutTimer = EaseOutTimer(1, 2)
@@ -77,25 +87,10 @@ class DebugOverlay(QOpenGLWidget):
         self._sampling_pending = False
 
         self.offset_timer = EaseOutTimer(0.3, 2)
+        self._last_refresh = 0.0
 
         self.last_update_cpu = -1.0
-        self.beat_datas: deque[float] = deque(maxlen=800)
-        self.beat_points: deque[int] = deque(maxlen=800)
-        player = getattr(getattr(ctx, 'playing_manager', None), '_player', None)
-        if player is not None and hasattr(player, 'beatDataReady'):
-            player.beatDataReady.connect(self.onBeatData)
-            player.beatDataReset.connect(self._resetBeatData)
         self.hide()
-
-    def onBeatData(self, intensity: float, is_point: bool) -> None:
-        if not self.ctx.debugging:
-            return
-        self.beat_datas.append(float(intensity))
-        self.beat_points.append(int(is_point))
-
-    def _resetBeatData(self) -> None:
-        self.beat_datas.clear()
-        self.beat_points.clear()
 
     def showEvent(self, event: QShowEvent) -> None:
         self._startTicks()
@@ -130,6 +125,7 @@ class DebugOverlay(QOpenGLWidget):
     def updateDatas(self) -> None:
         if not self.ctx.debugging:
             return
+        self._sampleNoise()
         if self._sampling:
             self._sampling_pending = True
             return
@@ -145,12 +141,45 @@ class DebugOverlay(QOpenGLWidget):
 
         def _finish() -> None:
             self._sampling = False
-            self.update()
             if self._sampling_pending:
                 self._sampling_pending = False
                 self.updateDatas()
 
         asyncTask(_sample, (), self, _finish)
+
+    def _onFFTData(self, _freqs: object, magnitudes: np.ndarray) -> None:
+        spectrum = np.asarray(magnitudes, dtype=np.float64)
+        if spectrum.size < 4:
+            return
+        energy = np.square(spectrum[1:])
+        total = float(energy.sum())
+        if total <= 0.0:
+            self._noise_entropy = 0.0
+            return
+        shares = energy / total
+        shares = shares[shares > 0.0]
+        entropy = float(-(shares * np.log(shares)).sum())
+        self._noise_entropy = max(0.0, min(1.0, entropy / math.log(energy.size)))
+
+    def _sampleNoise(self) -> None:
+        player = getattr(self.ctx, 'player', None)
+        if player is None or not player.isPlaying():
+            return
+        try:
+            position = float(player.getSmoothPosition())
+            db = float(player.db)
+        except Exception:
+            return
+        if self.noise_datas and abs(position - self.noise_datas[-1][0]) > 0.5:
+            self.noise_datas.clear()
+            self._noise_value = 0.0
+        loudness = max(0.0, min(1.0, (db + 55.0) / 45.0))
+        noisy = min(
+            1.0,
+            self._noise_entropy * self._noise_entropy * loudness * 2.5,
+        )
+        self._noise_value += (noisy - self._noise_value) * 0.35
+        self.noise_datas.append((position, self._noise_value))
 
     def _processPids(self) -> dict[str, int]:
         pids = dict(self.ctx.process_pids)
@@ -263,11 +292,18 @@ class DebugOverlay(QOpenGLWidget):
     def refresh(
         self, _multiple_factor: float = 1.0, raise_overlay: bool = False
     ) -> None:
-        self.setVisible(self.ctx.debugging)
-        if self.ctx.debugging:
-            if raise_overlay:
-                self.raise_()
-            self.update()
+        visible = self.ctx.debugging
+        if self.isVisible() != visible:
+            self.setVisible(visible)
+        if not visible:
+            return
+        if raise_overlay:
+            self.raise_()
+        now = time.perf_counter()
+        if now - self._last_refresh < 1.0 / 60.0:
+            return
+        self._last_refresh = now
+        self.update()
 
     def adjustToParent(self) -> None:
         parent = self.parentWidget()
@@ -368,7 +404,8 @@ class DebugOverlay(QOpenGLWidget):
             chart_width = column_width - 10
             mem_rect = QRect(5, y - 215, chart_width, 200)
             cpu_rect = QRect(5, y - 430, chart_width, 200)
-            beat_rect = QRect(5, y - 645, chart_width, 200)
+            beat_height = 100
+            beat_rect = QRect(5, y - 445 - beat_height, chart_width, beat_height)
 
             painter.drawRect(
                 0,
@@ -450,22 +487,88 @@ class DebugOverlay(QOpenGLWidget):
 
             painter.save()
             painter.setClipRect(beat_rect)
-            if self.beat_datas:
-                path = QPainterPath()
-                for i, value in enumerate(self.beat_datas):
-                    x = 5 + chart_width * i / 800
-                    y_ = y - 445 - value * 180
-                    (path.moveTo if i == 0 else path.lineTo)(x, y_)
-                painter.drawPath(path)
-                self._drawText(
-                    painter, 10, y - 455, f'Beat intensity - {self.beat_datas[-1]:.2f}'
+            center_x = beat_rect.left() + beat_rect.width() / 2.0
+            top = float(beat_rect.top())
+            height = float(beat_rect.height())
+            manager = getattr(self.ctx, 'playing_manager', None)
+            result = getattr(manager, 'beatThisResult', None)
+            player = getattr(self.ctx, 'player', None)
+            position = 0.0
+            if player is not None:
+                try:
+                    position = float(player.getSmoothPosition())
+                except Exception:
+                    position = 0.0
+            scale = (beat_rect.width() / 2.0) / 2.0
+            if result is not None and cfg.beat_detection_enabled:
+                first = bisect_left(result.beats, position - 2.5)
+                last = bisect_right(result.beats, position + 2.5)
+                visible_events = result.events[first:last]
+                for event in visible_events:
+                    if event.duration <= 0:
+                        continue
+                    color = (
+                        QColor(255, 170, 70) if event.downbeat else QColor(80, 200, 255)
+                    )
+                    color.setAlpha(52)
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.setBrush(color)
+                    left = center_x + (event.time - position) * scale
+                    right = center_x + (event.time + event.duration - position) * scale
+                    painter.drawRect(QRectF(left, top + 2, right - left, height - 4))
+                for event in visible_events:
+                    x = center_x + (event.time - position) * scale
+                    if x < beat_rect.left() or x > beat_rect.right():
+                        continue
+                    color = (
+                        QColor(255, 170, 70) if event.downbeat else QColor(80, 200, 255)
+                    )
+                    painter.setPen(QPen(color, 2))
+                    painter.drawLine(QPointF(x, top), QPointF(x, top + height))
+            if self.noise_datas:
+                noise_path = QPainterPath()
+                value_height = max(1.0, height - 20.0)
+                value_bottom = top + height - 16.0
+                started = False
+                for sample_position, noisy in self.noise_datas:
+                    if (
+                        sample_position < position - 2.2
+                        or sample_position > position + 2.2
+                    ):
+                        continue
+                    x = center_x + (sample_position - position) * scale
+                    y_ = value_bottom - noisy * value_height
+                    if started:
+                        noise_path.lineTo(x, y_)
+                    else:
+                        noise_path.moveTo(x, y_)
+                        started = True
+                painter.setPen(
+                    QPen(
+                        QColor(140, 255, 170)
+                        if theme.isDark()
+                        else QColor(20, 160, 90),
+                        2,
+                    )
                 )
-            painter.setPen(QPen(QColor(210, 105, 105, 180), 1))
-            for i, point in enumerate(self.beat_points):
-                if not point:
-                    continue
-                x = int(5 + chart_width * i / 800)
-                painter.drawLine(x, y - 645, x, y - 445)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawPath(noise_path)
+            painter.setPen(
+                QPen(
+                    QColor(255, 255, 255) if theme.isDark() else QColor(0, 0, 0),
+                    1,
+                )
+            )
+            self._drawText(
+                painter,
+                10,
+                beat_rect.bottom() - 9,
+                f'Beat This! · {result.model}'
+                if result is not None and cfg.beat_detection_enabled
+                else 'Beat This!',
+            )
+            painter.setPen(QPen(QColor(255, 255, 255), 2))
+            painter.drawLine(QPointF(center_x, top), QPointF(center_x, top + height))
             painter.restore()
 
             y += 10

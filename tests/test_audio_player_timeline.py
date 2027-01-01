@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -38,7 +39,7 @@ class OutputStream:
         self.closed = True
 
 
-def waitUntil(predicate, timeout: float = 3.0) -> None:
+def waitUntil(predicate: Callable[[], bool], timeout: float = 3.0) -> None:
     deadline = time.perf_counter() + timeout
     while not predicate() and time.perf_counter() < deadline:
         time.sleep(0.002)
@@ -50,6 +51,7 @@ def pump(player: AudioPlayer, count: int) -> None:
     info = SimpleNamespace(outputBufferDacTime=0.0, currentTime=0.0)
     status = SimpleNamespace(output_underflow=False)
     for _ in range(count):
+        waitUntil(lambda: not player._audio_queue.empty())
         player._audio_callback(out, 2048, info, status)
 
 
@@ -82,7 +84,6 @@ def main() -> None:
             )
             player.loadPrepared(PreparedAudioBuffer(source, rate, 2))
             player.play()
-            waitUntil(lambda: player._ring.availableBlocks >= 150)
             pump(player, 100)
             current = player.current_index
             assert current == 100 * 2048
@@ -102,19 +103,15 @@ def main() -> None:
             assert player.seekTimeline(2.0)
             assert player.current_index == rate * 2
             assert abs(player.getPosition() - 2.0) < 1e-3
-            waitUntil(lambda: player._ring.availableBlocks >= 2)
             pump(player, 1)
             assert player.current_index >= rate * 2
 
             boundary = player.queueNext(7.25, transition, following, 0.5)
             assert boundary == (rate * 7 + rate // 4, rate * 8 + rate // 4)
             assert player.seekTimeline(7.5)
-            waitUntil(lambda: player._ring.availableBlocks >= 2)
             pump(player, 1)
             assert player._track_origin == 0
-            started = player.beginQueuedTrack(
-                boundary[0], rate * 3, 0.5, boundary[1]
-            )
+            started = player.beginQueuedTrack(boundary[0], rate * 3, 0.5, boundary[1])
             assert started == boundary
             assert abs(player.getLength() - 3.0) < 1e-3
             assert player._track_origin == boundary[0]

@@ -62,7 +62,6 @@ class Events(StrEnum):
     DB_CHANGED = auto()
     COLLECT_DEBUG_INFO = auto()
     EMIT_DEBUG_INFO = auto()
-    BEAT_POINT = auto()
     START_CROSSFADE = auto()
     FINISH_CROSSFADE = auto()
     TERMINAL_SIZE_CHANGED = auto()

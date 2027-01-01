@@ -9,6 +9,7 @@ from qfluentwidgets import InfoBar, MessageBox, TransparentPushButton
 
 from core import theme
 from core.app_context import AppContext
+from core.beat_effects import backgroundFlashAmount, flashWhite
 from core.color import mixColor
 from core.config import cfg
 from core.i18n import bindText, tr
@@ -67,12 +68,22 @@ class PlaylistPage(QWidget):
         self.hide()
 
         self.bg_color = QColor(0, 0, 0)
+        self._last_beat_flash = 0.0
 
         event_bus.subscribe(Events.SONG_CHANGED, self._onSongChanged)
         event_bus.subscribe(Events.SONG_CHANGED, self._updateDatas)
         event_bus.subscribe(Events.PLAYLIST_CHANGED, self.refreshPlaylistWidget)
         event_bus.subscribe(Events.POST_THEME_CHANGED, self._updateDatas)
         event_bus.subscribe(Events.BACKGROUND_RATIO_CHANGED, self._updateDatas)
+        event_bus.subscribe(Events.REPAINT, self._onBeatEffectTick)
+
+    def _onBeatEffectTick(self, _multiple_factor: float = 1.0) -> None:
+        if not self.isVisible():
+            return
+        flash = backgroundFlashAmount(self.ctx)
+        if flash > 0.0 or self._last_beat_flash > 0.0:
+            self._last_beat_flash = flash
+            self.update()
 
     @property
     def _dp(self):
@@ -199,6 +210,8 @@ class PlaylistPage(QWidget):
     def paintEvent(self, event: QPaintEvent) -> None:
         painter = QPainter(self)
         painter.setPen(QPen(WHITE if theme.isDark() else QColor(0, 0, 0, 100), 1))
-        painter.setBrush(self.bg_color)
+        painter.setBrush(
+            flashWhite(self.bg_color, backgroundFlashAmount(self.ctx))
+        )
         painter.drawRoundedRect(self.rect(), 10, 10)
         painter.end()

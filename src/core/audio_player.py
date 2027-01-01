@@ -21,7 +21,6 @@ from PySide6.QtCore import (
     QEasingCurve,
     QObject,
     QPropertyAnimation,
-    QTimer,
     Qt,
     Signal,
     Slot,
@@ -43,7 +42,6 @@ from core.audio_processing import (
     AudioProcessor,
     applyEqualizer,
 )
-from core.beat import BeatDetector, BeatFrame
 from core.compute_worker import callCompute
 from core.config import cfg
 from core.crossfade import _apply_agc, _build_fades, _limit_samples, _silence_span
@@ -139,9 +137,7 @@ class AudioPlayer(QObject):
     seekRequested = Signal(float)
     fftDataReady = Signal(np.ndarray, np.ndarray)  # (freqs, magnitudes)
     equalizerFFTDataReady = Signal(np.ndarray, np.ndarray, np.ndarray)
-    beatDataReady = Signal(float, bool)
-    beatDataReset = Signal()
-    _beatFramesReady = Signal(int, object)
+    analysisReset = Signal()
     _spectrumReady = Signal(int, object, object, object)
     _equalizerKernelReady = Signal(int, int, object)
 
@@ -186,7 +182,6 @@ class AudioPlayer(QObject):
         self.fft_size = int(cfg.fft_size)
         self._analysis_generation = 0
         self._analysis_sequence = 0
-        self._beatFramesReady.connect(self._publishBeatFrames)
         self._spectrumReady.connect(self._publishSpectrum)
 
         self.play_speed = cfg.play_speed
@@ -423,7 +418,7 @@ class AudioPlayer(QObject):
         self._prepared_end_index = 0
         self._clearQueue()
         self._producer_target_lead = _PRODUCER_EARLY_LEAD
-        self._resetBeatAnalysis()
+        self._resetAnalysis()
         self._playback_time = 0.0
         self.is_playing = False
         self.is_paused = False
@@ -705,7 +700,7 @@ class AudioPlayer(QObject):
             self._smooth_position_start = self._playback_time
             self._smooth_position_end = self._playback_time
             self._producer_target_lead = self._producerDesiredLead()
-            self._resetBeatAnalysis()
+            self._resetAnalysis()
             self.current_index = frame
             self._clearQueue()
             if self.is_playing or (self.stream is not None and self.stream.active):
@@ -792,7 +787,7 @@ class AudioPlayer(QObject):
             self._prepared_end_index = 0
             self._clearQueue()
             self._producer_target_lead = _PRODUCER_EARLY_LEAD
-            self._resetBeatAnalysis()
+            self._resetAnalysis()
             self._playback_time = 0.0
             self.is_playing = False
             self.is_paused = False
@@ -854,7 +849,7 @@ class AudioPlayer(QObject):
             self.sample_rate = rate
             self.setEqualizer()
             self._clearQueue()
-            self._resetBeatAnalysis()
+            self._resetAnalysis()
             if was_playing:
                 self._startProducer()
                 self._startStream()
@@ -1076,7 +1071,7 @@ class AudioPlayer(QObject):
                 self.stream.stop()
             self.is_playing = False
             self.is_paused = True
-            self._resetBeatAnalysis()
+            self._resetAnalysis()
 
     def resume(self) -> None:
         self.play()
@@ -1101,7 +1096,7 @@ class AudioPlayer(QObject):
             self._prepared_start_index = 0
             self._prepared_end_index = 0
             self._producer_target_lead = _PRODUCER_EARLY_LEAD
-            self._resetBeatAnalysis()
+            self._resetAnalysis()
             self._playback_time = 0.0
             self.is_playing = False
             self.is_paused = False
@@ -1125,7 +1120,7 @@ class AudioPlayer(QObject):
             self._prepared_start_index = self.current_index
             self._prepared_end_index = self.current_index
             self._producer_target_lead = self._producerDesiredLead()
-            self._resetBeatAnalysis()
+            self._resetAnalysis()
             self._clearQueue()
             if self.is_playing:
                 self._startProducer()
@@ -1564,7 +1559,7 @@ class AudioPlayer(QObject):
     def animPlayPitch(self, value: float) -> None:
         self.play_pitch = max(-12.0, min(12.0, value))
 
-    def _resetBeatAnalysis(self) -> None:
+    def _resetAnalysis(self) -> None:
         self._analysis_generation += 1
         with self._callback_events_lock:
             self._pending_full_finished = False
@@ -1572,7 +1567,7 @@ class AudioPlayer(QObject):
         with self.fft_queue.mutex:
             self.fft_queue.queue.clear()
             self.fft_queue.not_full.notify_all()
-        self.beatDataReset.emit()
+        self.analysisReset.emit()
 
     @Slot(int, object, object, object)
     def _publishSpectrum(
@@ -1588,44 +1583,12 @@ class AudioPlayer(QObject):
                 frequencies, original_magnitudes, magnitudes
             )
 
-    @Slot(int, object)
-    def _publishBeatFrames(
-        self, generation: int, frames: list[tuple[BeatFrame, float]]
-    ) -> None:
-        if generation != self._analysis_generation:
-            return
-        if not cfg.beat_detection_enabled:
-            self.beatDataReady.emit(0.0, False)
-            return
-        for beat, presentation_time in frames:
-            self.beatDataReady.emit(beat.intensity, beat.is_point)
-            if beat.is_point:
-                delay_ms = max(
-                    0, round((presentation_time - time.perf_counter()) * 1000)
-                )
-                if delay_ms == 0:
-                    self._publishBeatPoint(generation)
-                else:
-                    QTimer.singleShot(
-                        delay_ms,
-                        lambda g=generation: self._publishBeatPoint(g),
-                    )
-
-    def _publishBeatPoint(self, generation: int) -> None:
-        if generation != self._analysis_generation or not cfg.beat_detection_enabled:
-            return
-        event_bus.emit(Events.BEAT_POINT)
-
     def _fft_worker(self) -> None:
         spectrum = SpectrumAnalyzer()
         original_spectrum = SpectrumAnalyzer()
-        detector = BeatDetector()
         generation = -1
         sample_rate = 0
         last_sequence = -1
-        analyzed_samples = 0
-        beat_enabled = False
-        detector_settings: tuple[float, int, int, int] | None = None
         while self.fft_thread_running:
             packet = self.fft_queue.get()
             if packet is None or not self.fft_thread_running:
@@ -1634,9 +1597,8 @@ class AudioPlayer(QObject):
                 packet_generation,
                 packet_sequence,
                 rate,
-                presentation_time,
+                _presentation_time,
                 chunk,
-                beat_samples,
                 original_chunk,
             ) = packet
             if packet_generation != self._analysis_generation:
@@ -1648,55 +1610,9 @@ class AudioPlayer(QObject):
             ):
                 spectrum.reset()
                 original_spectrum.reset()
-                detector.reset()
-                analyzed_samples = 0
             generation = packet_generation
             sample_rate = rate
             last_sequence = packet_sequence
-            hop_seconds = cfg.beat_detection_hop_seconds
-            low_hz = cfg.beat_detection_low_hz
-            high_hz = cfg.beat_detection_high_hz
-            settings = (hop_seconds, low_hz, high_hz, beat_samples.shape[1])
-            if (
-                beat_enabled != cfg.beat_detection_enabled
-                or settings != detector_settings
-            ):
-                detector.reset()
-                analyzed_samples = 0
-            beat_enabled = cfg.beat_detection_enabled
-            detector_settings = settings
-
-            try:
-                if beat_enabled:
-                    beat_frames = detector.process(
-                        beat_samples,
-                        sample_rate,
-                        sensitivity=cfg.beat_detection_sensitivity,
-                        smoothing=cfg.beat_detection_smoothing,
-                        hop_seconds=hop_seconds,
-                        min_interval=cfg.beat_detection_min_interval,
-                        low_hz=low_hz,
-                        high_hz=high_hz,
-                        point_threshold=cfg.beat_detection_point_threshold,
-                    )
-                else:
-                    beat_frames = [BeatFrame(0.0, 0.0, False)]
-            except Exception:
-                self._logger.exception('beat analysis failed')
-                detector.reset()
-                analyzed_samples = 0
-                beat_frames = []
-            block_start = analyzed_samples / max(1, sample_rate)
-            analyzed_samples += len(beat_samples)
-            if not self.fft_thread_running:
-                break
-            self._beatFramesReady.emit(
-                generation,
-                [
-                    (beat, presentation_time + beat.time - block_start)
-                    for beat in beat_frames
-                ],
-            )
 
             if not self.fft_enabled:
                 spectrum.reset()
@@ -1890,14 +1806,13 @@ class AudioPlayer(QObject):
                 ):
                     skip_nosound = True
 
-        if copy_len > 0 and (self.fft_enabled or cfg.beat_detection_enabled):
+        if copy_len > 0 and self.fft_enabled:
             packet = (
                 generation,
                 sequence,
                 sample_rate,
                 presentation_time,
                 monitor_chunk,
-                chunk[:copy_len, : self.output_channels],
                 np.clip(
                     original_chunk[:copy_len, : self.output_channels] * gain,
                     -1.0,

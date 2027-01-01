@@ -7,14 +7,30 @@ import shiboken6
 from PySide6.QtCore import (
     Property,
     QEasingCurve,
+    QEvent,
+    QPoint,
     QPropertyAnimation,
+    QRect,
     QSize,
     QTimer,
     Signal,
 )
-from PySide6.QtGui import QColor, QPaintEvent, QPainter, QResizeEvent, Qt
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QFontDatabase,
+    QKeyEvent,
+    QMouseEvent,
+    QPaintEvent,
+    QPainter,
+    QPen,
+    QResizeEvent,
+    Qt,
+)
 from PySide6.QtWidgets import (
+    QAbstractScrollArea,
     QFormLayout,
+    QFrame,
     QGraphicsDropShadowEffect,
     QHBoxLayout,
     QLabel,
@@ -46,6 +62,13 @@ from qfluentwidgets import (
 from core import theme
 from core.app_context import AppContext
 from core.audio_player import getAudioDevices
+from core.beat_this import (
+    BEAT_THIS_MODELS,
+    BeatThisModelSpec,
+    getBeatThisModel,
+    installBeatThis,
+    isBeatThisReady,
+)
 from core.config import cfg, decryptSecret, encryptSecret, scheduleConfigSave
 from core.downloader import asyncTask
 from core.i18n import (
@@ -60,6 +83,12 @@ from core.i18n import (
 from core.icons import bindIcon
 from core.llm import LLM
 from core.models import CurveInfo
+from core.onnx_runtime import (
+    OnnxRuntimeHardware,
+    getOnnxRuntimeHardware,
+    installOnnxRuntime,
+    isOnnxRuntimeReady,
+)
 from core.whisper_lyrics import (
     WHISPER_MODELS,
     WhisperHardware,
@@ -315,9 +344,181 @@ class SectionContainer(QWidget):
     contentHeight = Property(int, getContentHeight, setContentHeight)
 
 
+class FontGrid(QAbstractScrollArea):
+    fontSelected = Signal(str)
+    _ROW_HEIGHT = 86
+
+    def __init__(self, default_family: str) -> None:
+        super().__init__()
+        self._fallback = QFont(default_family)
+        self._fallback.setPixelSize(22)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setFixedHeight(3 * self._ROW_HEIGHT)
+        self.viewport().setAutoFillBackground(False)
+        self.viewport().setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.verticalScrollBar().setSingleStep(self._ROW_HEIGHT // 2)
+        self._families: list[str] = []
+        self._matches: list[str] = []
+        self._columns = 1
+        self._current = 0
+        self._hovered = -1
+
+    def filterFonts(self, text: str) -> None:
+        if not self._families:
+            self._families = QFontDatabase.families()
+        query = text.strip().casefold()
+        self._matches = [f for f in self._families if query in f.casefold()]
+        current = self.font().family()
+        if not query and current in self._matches:
+            self._matches.remove(current)
+            self._matches.insert(0, current)
+        self._current = 0
+        self._hovered = -1
+        self.verticalScrollBar().setValue(0)
+        self._layoutGrid()
+
+    def _layoutGrid(self) -> None:
+        self._columns = max(1, self.viewport().width() // 190)
+        rows = (len(self._matches) + self._columns - 1) // self._columns
+        bar = self.verticalScrollBar()
+        bar.setPageStep(self.viewport().height())
+        bar.setRange(0, max(0, rows * self._ROW_HEIGHT - bar.pageStep()))
+        self.viewport().update()
+
+    @override
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        self._layoutGrid()
+
+    def _cardRect(self, index: int) -> QRect:
+        row, column = divmod(index, self._columns)
+        width = self.viewport().width() // self._columns
+        y = row * self._ROW_HEIGHT - self.verticalScrollBar().value()
+        return QRect(column * width, y, width, self._ROW_HEIGHT).adjusted(4, 4, -4, -4)
+
+    def _indexAt(self, pos: QPoint) -> int:
+        row = (pos.y() + self.verticalScrollBar().value()) // self._ROW_HEIGHT
+        column = pos.x() // max(1, self.viewport().width() // self._columns)
+        index = row * self._columns + column
+        if 0 <= index < len(self._matches) and self._cardRect(index).contains(pos):
+            return index
+        return -1
+
+    @override
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        hovered = self._indexAt(event.position().toPoint())
+        if hovered != self._hovered:
+            self._hovered = hovered
+            self.viewport().setCursor(
+                Qt.CursorShape.PointingHandCursor
+                if hovered >= 0
+                else Qt.CursorShape.ArrowCursor
+            )
+            self.viewport().update()
+
+    @override
+    def leaveEvent(self, event: QEvent) -> None:
+        self._hovered = -1
+        self.viewport().update()
+        super().leaveEvent(event)
+
+    @override
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        index = self._indexAt(event.position().toPoint())
+        if event.button() == Qt.MouseButton.LeftButton and index >= 0:
+            self._current = index
+            self.fontSelected.emit(self._matches[index])
+            self.viewport().update()
+
+    @override
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        steps = {
+            Qt.Key.Key_Left: -1,
+            Qt.Key.Key_Right: 1,
+            Qt.Key.Key_Up: -self._columns,
+            Qt.Key.Key_Down: self._columns,
+        }
+        if self._matches and event.key() in steps:
+            self._current = max(
+                0, min(len(self._matches) - 1, self._current + steps[event.key()])
+            )
+            bar = self.verticalScrollBar()
+            top = self._current // self._columns * self._ROW_HEIGHT
+            bottom = top + self._ROW_HEIGHT
+            bar.setValue(max(bottom - bar.pageStep(), min(top, bar.value())))
+            self.viewport().update()
+        elif self._matches and event.key() in (
+            Qt.Key.Key_Return,
+            Qt.Key.Key_Enter,
+            Qt.Key.Key_Space,
+        ):
+            self.fontSelected.emit(self._matches[self._current])
+        else:
+            super().keyPressEvent(event)
+
+    @override
+    def paintEvent(self, event: QPaintEvent) -> None:
+        painter = QPainter(self.viewport())
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        ink = QColor('white' if theme.isDark() else 'black')
+        accent = theme.getSystemThemeColor()
+        center = Qt.AlignmentFlag.AlignCenter
+        if not self._matches:
+            painter.setPen(ink)
+            painter.drawText(
+                self.viewport().rect(), center, tr('setting_page.font_empty')
+            )
+        offset = self.verticalScrollBar().value()
+        first = (offset + event.rect().top()) // self._ROW_HEIGHT
+        end = (offset + event.rect().bottom()) // self._ROW_HEIGHT + 1
+        for index in range(
+            first * self._columns, min(len(self._matches), end * self._columns)
+        ):
+            family = self._matches[index]
+            rect = self._cardRect(index)
+            selected = family == self.font().family()
+            focused = self.hasFocus() and index == self._current
+            fill = QColor(accent if selected else ink)
+            fill.setAlpha(
+                36 if selected else 22 if index == self._hovered or focused else 10
+            )
+            border = QColor(ink)
+            border.setAlpha(70 if focused else 30)
+            painter.setPen(QPen(accent, 2) if selected else QPen(border, 1))
+            painter.setBrush(fill)
+            painter.drawRoundedRect(rect, 8, 8)
+            painter.setPen(ink)
+            preview = QFont(self._fallback)
+            preview.setFamily(family)
+            preview.setStyleStrategy(QFont.StyleStrategy.NoFontMerging)
+            painter.setFont(preview)
+            sample = rect.adjusted(6, 4, -6, -27)
+            metrics = painter.fontMetrics()
+            if metrics.inFont('你') and metrics.inFont('好'):
+                painter.drawText(sample, center, 'Abc123你好')
+            else:
+                painter.setFont(self._fallback)
+                suffix = painter.fontMetrics().horizontalAdvance('你好')
+                prefix = metrics.horizontalAdvance('Abc123')
+                painter.drawText(sample.adjusted(prefix, 0, 0, 0), center, '你好')
+                painter.setFont(preview)
+                painter.drawText(sample.adjusted(0, 0, -suffix, 0), center, 'Abc123')
+            painter.setFont(self.font())
+            label = painter.fontMetrics().elidedText(
+                family, Qt.TextElideMode.ElideRight, rect.width() - 16
+            )
+            painter.drawText(rect.adjusted(8, 47, -8, -7), center, label)
+        painter.end()
+
+
 class SettingPage(QWidget):
     whisperInstallProgress = Signal(str, float)
     whisperInstallFinished = Signal(str)
+    onnxRuntimeInstallProgress = Signal(str, float)
+    onnxRuntimeInstallFinished = Signal(str)
+    beatThisInstallProgress = Signal(str, float)
+    beatThisInstallFinished = Signal(str)
 
     def __init__(
         self,
@@ -439,6 +640,7 @@ class SettingPage(QWidget):
             f'border: 1px solid {"rgba(255, 255, 255, 28)" if theme.isDark() else "rgba(0, 0, 0, 28)"};'
             'border-radius: 22px; padding-left: 16px; padding-right: 48px;}'
         )
+        self.font_grid.viewport().update()
 
     @override
     def resizeEvent(self, event: QResizeEvent) -> None:
@@ -454,10 +656,17 @@ class SettingPage(QWidget):
         self._refreshAnchorBox()
         self._refreshWhisperModels()
         self._refreshWhisperState()
+        self._refreshOnnxRuntimeState()
+        self._refreshBeatThisModels()
+        self._refreshBeatThisState()
         if hasattr(self, 'target_lufs_label'):
             self.target_lufs_label.setText(tr('setting_page.target_lufs_value'))
         self.search_input.setPlaceholderText(tr('setting_page.search_placeholder'))
         self.search_input.setAccessibleName(tr('setting_page.search_placeholder'))
+        self.font_search.setPlaceholderText(tr('setting_page.font_search'))
+        self.font_search.setAccessibleName(tr('setting_page.font_search'))
+        self.font_grid.setAccessibleName(tr('setting_page.font'))
+        self.font_grid.viewport().update()
         self._filterSettings()
 
     def _initOptions(self) -> None:
@@ -517,16 +726,20 @@ class SettingPage(QWidget):
         self._addGroup(
             'setting_page.group_experimental', 'setting_page.group_experimental_desc'
         )
+        if lw:
+            lw.subtitle('Setting up ONNX runtime options...')
+        self._addOnnxRuntimeSection()
         self._addWhisperSection()
         if lw:
             lw.subtitle('Setting up beat detection options...')
         self._addBeatSection()
+        self._addBeatEffectsSection()
 
         for slider in self.findChildren(QSlider):
             slider.wheelEvent = lambda e: e.ignore()  # type: ignore[method-assign]
 
     def _addAppSection(self) -> None:
-        self.addSection(
+        self.app_section = self.addSection(
             'setting_page.app', 'setting_page.language_and_application_behavior'
         )
 
@@ -538,6 +751,41 @@ class SettingPage(QWidget):
             'setting_page.change_the_display_language_immediately',
             self.language_box,
         )
+
+        self.font_button = TransparentPushButton(self._app.font().family())
+        self.font_button.setCheckable(True)
+        bindIcon(self.font_button, 'drop_down')
+        font_card = self.addSetting(
+            'setting_page.font', 'setting_page.font_desc', self.font_button
+        )
+        font_card.setClickEnabled(True)
+        font_card.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.font_panel = QWidget()
+        panel_layout = QVBoxLayout(self.font_panel)
+        panel_layout.setContentsMargins(8, 0, 8, 4)
+        panel_layout.setSpacing(8)
+        search_row = QHBoxLayout()
+        self.font_search = SearchLineEdit()
+        self.font_search.setPlaceholderText(tr('setting_page.font_search'))
+        self.font_search.setAccessibleName(tr('setting_page.font_search'))
+        reset = TransparentPushButton(FluentIcon.SYNC, '')
+        bindText(reset, 'setting_page.font_reset')
+        search_row.addWidget(self.font_search, 1)
+        search_row.addWidget(reset)
+        panel_layout.addLayout(search_row)
+        self.font_grid = FontGrid(self.ctx.harmony_font_family)
+        self.font_grid.setAccessibleName(tr('setting_page.font'))
+        panel_layout.addWidget(self.font_grid)
+        panel_layout.setVerticalSizeConstraint(QLayout.SizeConstraint.SetFixedSize)
+        self.font_panel.hide()
+        self._addOptionWidget(
+            self.font_panel, ('setting_page.font', 'setting_page.font_desc')
+        )
+        font_card.clicked.connect(self.font_button.toggle)
+        self.font_button.toggled.connect(self._toggleFonts)
+        self.font_search.textChanged.connect(self.font_grid.filterFonts)
+        self.font_grid.fontSelected.connect(self._selectFont)
+        reset.clicked.connect(lambda: self._selectFont(self.ctx.harmony_font_family))
 
         self.addCheckSetting(
             'setting_page.enable_smtc',
@@ -563,6 +811,25 @@ class SettingPage(QWidget):
             'afk_secs',
             advanced=True,
         )
+
+    def _toggleFonts(self, expanded: bool) -> None:
+        bindIcon(self.font_button, 'drop_up' if expanded else 'drop_down')
+        self.font_panel.setVisible(expanded)
+        self.app_section.refreshContentHeight()
+        if expanded:
+            self.font_grid.filterFonts(self.font_search.text())
+            self.font_search.setFocus()
+            self.scroller.ensureWidgetVisible(self.font_panel, 0, 12)
+
+    def _selectFont(self, family: str) -> None:
+        if family == self._app.font().family():
+            return
+        cfg.ui_font_family = family
+        theme.applyUiFont(self._app, family, self.ctx.harmony_font_family)
+        self.font_button.setText(family)
+        self.font_grid.viewport().update()
+        self.reloadAllLayouts()
+        scheduleConfigSave()
 
     def _onDebugModeChanged(self, enabled: bool) -> None:
         if self.ctx.main_window is not None:
@@ -715,12 +982,23 @@ class SettingPage(QWidget):
             'crossfade_bpm_window',
             advanced=True,
         )
-        self.addCheckSetting(
+        tempo_match = self.addCheckSetting(
             'setting_page.crossfade_tempo_match',
             'setting_page.crossfade_tempo_match_description',
             'crossfade_tempo_match',
             advanced=True,
         )
+        beat_alignment = self.addCheckSetting(
+            'setting_page.crossfade_use_beat_this',
+            'setting_page.crossfade_use_beat_this_description',
+            'crossfade_use_beat_this',
+            advanced=True,
+        )
+        beat_alignment.setEnabled(tempo_match.isChecked())
+        tempo_match.toggled.connect(beat_alignment.setEnabled)
+        for box in (tempo_match, beat_alignment):
+            box.checkStateChanged.connect(scheduleConfigSave)
+            box.checkStateChanged.connect(self.ctx.playing_manager.refreshCrossfade)
         self.addCheckSetting(
             'setting_page.crossfade_agc',
             'setting_page.crossfade_agc_description',
@@ -785,7 +1063,7 @@ class SettingPage(QWidget):
         self.eq_edit = EQEditor()
         self.eq_edit.setBands(cfg.eq_bands)
         self._player.equalizerFFTDataReady.connect(self.eq_edit.updateFFTData)
-        self._player.beatDataReset.connect(self.eq_edit._resetFFT)
+        self._player.analysisReset.connect(self.eq_edit._resetFFT)
         self.eq_edit.edited.connect(self._onEQEdited)
         self._addOptionWidget(self.eq_edit, ('setting_page.EQ',))
 
@@ -920,7 +1198,7 @@ class SettingPage(QWidget):
         middle_widget = QWidget()
         middle_layout = QHBoxLayout()
         middle_layout.addWidget(self.target_lufs_label)
-        self.target_lufs_viewer = NumberViewer(self.ctx.harmony_font_family, self.ctx)
+        self.target_lufs_viewer = NumberViewer(self.ctx)
         self.target_lufs_viewer.setText(str(cfg.target_lufs))
         middle_layout.addWidget(self.target_lufs_viewer)
         middle_layout.addSpacerItem(
@@ -1136,6 +1414,201 @@ class SettingPage(QWidget):
             'sfft_multiple',
             advanced=True,
         )
+
+    def _addOnnxRuntimeSection(self) -> None:
+        self._onnx_runtime_installing = False
+        self._onnx_runtime_install_error = ''
+        self._onnx_runtime_hardware: OnnxRuntimeHardware | None = None
+        self._onnx_runtime_ready = False
+        self.onnx_runtime_section = self.addSection(
+            'setting_page.onnx_runtime', 'setting_page.onnx_runtime_description'
+        )
+        self.onnx_runtime_card = self._createTransparentCard()
+        layout = QVBoxLayout(self.onnx_runtime_card)
+        layout.setContentsMargins(16, 12, 16, 12)
+        layout.setSpacing(12)
+        title = QLabel()
+        bindText(title, 'setting_page.onnx_runtime_installation')
+        title.setStyleSheet('font-weight: bold;')
+        layout.addWidget(title)
+        self.onnx_runtime_hardware_label = QLabel()
+        self.onnx_runtime_hardware_label.setWordWrap(True)
+        self.onnx_runtime_runtime_label = QLabel()
+        self.onnx_runtime_runtime_label.setWordWrap(True)
+        self.onnx_runtime_status_label = QLabel()
+        self.onnx_runtime_status_label.setWordWrap(True)
+        layout.addWidget(self.onnx_runtime_hardware_label)
+        layout.addWidget(self.onnx_runtime_runtime_label)
+        layout.addWidget(self.onnx_runtime_status_label)
+        self._subtitle_labels.extend([
+            self.onnx_runtime_hardware_label,
+            self.onnx_runtime_runtime_label,
+            self.onnx_runtime_status_label,
+        ])
+        self.onnx_runtime_progress_bar = ProgressBar(useAni=False)
+        self.onnx_runtime_progress_bar.setRange(0, 1000)
+        self.onnx_runtime_progress_bar.setValue(0)
+        self.onnx_runtime_progress_bar.hide()
+        layout.addWidget(self.onnx_runtime_progress_bar)
+        self.onnx_runtime_install_button = PushButton()
+        layout.addWidget(
+            self.onnx_runtime_install_button, 0, Qt.AlignmentFlag.AlignRight
+        )
+        self.addSeparateWidget(
+            self.onnx_runtime_card,
+            search_keys=(
+                'setting_page.onnx_runtime_installation',
+                'setting_page.onnx_runtime_description',
+                'setting_page.onnx_runtime_hardware',
+                'setting_page.onnx_runtime_runtime',
+                'setting_page.onnx_runtime_install',
+            ),
+        )
+        self._refreshOnnxRuntimeState()
+        self.onnx_runtime_install_button.clicked.connect(self._installOnnxRuntime)
+        self.onnxRuntimeInstallProgress.connect(
+            self._onOnnxRuntimeInstallProgress, Qt.ConnectionType.QueuedConnection
+        )
+        self.onnxRuntimeInstallFinished.connect(
+            self._onOnnxRuntimeInstallFinished, Qt.ConnectionType.QueuedConnection
+        )
+        self._loadOnnxRuntimeSetup()
+
+    def _loadOnnxRuntimeSetup(self) -> None:
+        result: dict[str, object] = {}
+
+        def _detect() -> None:
+            result['hardware'] = getOnnxRuntimeHardware()
+            result['ready'] = isOnnxRuntimeReady()
+
+        def _apply() -> None:
+            hardware = result.get('hardware')
+            if hardware is None:
+                return
+            self._onnx_runtime_hardware = hardware  # type: ignore[assignment]
+            self._onnx_runtime_ready = bool(result.get('ready', False))
+            self._refreshOnnxRuntimeState()
+
+        asyncTask(_detect, (), self, _apply)
+
+    def _refreshOnnxRuntimeState(self) -> None:
+        if self._onnx_runtime_hardware is None:
+            self.onnx_runtime_hardware_label.setText('Detecting audio hardware...')
+            self.onnx_runtime_runtime_label.setText('')
+            self.onnx_runtime_status_label.setText('')
+            self.onnx_runtime_install_button.setEnabled(False)
+            self.onnx_runtime_section.refreshContentHeight()
+            return
+        hardware = self._onnx_runtime_hardware
+        ready = self._onnx_runtime_ready or isOnnxRuntimeReady()
+        self._onnx_runtime_ready = ready
+        setBoundText(
+            self.onnx_runtime_hardware_label,
+            'setting_page.onnx_runtime_hardware_value',
+            description=hardware.description,
+        )
+        setBoundText(
+            self.onnx_runtime_runtime_label,
+            'setting_page.onnx_runtime_runtime_value',
+            runtime=hardware.runtime_label,
+        )
+        self.onnx_runtime_install_button.setEnabled(
+            not ready and not self._onnx_runtime_installing
+        )
+        if self._onnx_runtime_installing:
+            button_key = 'setting_page.onnx_runtime_installing'
+        elif self._onnx_runtime_install_error:
+            button_key = 'setting_page.onnx_runtime_retry'
+            setBoundText(
+                self.onnx_runtime_status_label,
+                'setting_page.onnx_runtime_install_failed',
+                error=tr(self._onnx_runtime_install_error),
+            )
+        elif ready:
+            button_key = 'setting_page.onnx_runtime_installed'
+            setBoundText(
+                self.onnx_runtime_status_label,
+                'setting_page.onnx_runtime_status_ready',
+            )
+        else:
+            button_key = 'setting_page.onnx_runtime_install'
+            setBoundText(
+                self.onnx_runtime_status_label,
+                'setting_page.onnx_runtime_status_required',
+            )
+        setBoundText(self.onnx_runtime_install_button, button_key)
+        self.onnx_runtime_section.refreshContentHeight()
+
+    def _installOnnxRuntime(self) -> None:
+        if self._onnx_runtime_installing or isOnnxRuntimeReady():
+            return
+        self._onnx_runtime_installing = True
+        self._onnx_runtime_install_error = ''
+        self.onnx_runtime_progress_bar.setValue(0)
+        self.onnx_runtime_progress_bar.show()
+        setBoundText(
+            self.onnx_runtime_status_label,
+            'setting_page.onnx_runtime_installing',
+        )
+        self._refreshOnnxRuntimeState()
+
+        def _progress(message: str, fraction: float) -> None:
+            if shiboken6.isValid(self):
+                self.onnxRuntimeInstallProgress.emit(message, fraction)
+
+        def _install() -> None:
+            error = ''
+            try:
+                installOnnxRuntime(_progress)
+            except Exception as e:
+                self._logger.exception(e)
+                error = str(e) or type(e).__name__
+            if shiboken6.isValid(self):
+                self.onnxRuntimeInstallFinished.emit(error)
+
+        asyncTask(_install, (), self._mwindow)
+
+    def _onOnnxRuntimeInstallProgress(self, message: str, fraction: float) -> None:
+        if not self._onnx_runtime_installing:
+            return
+        fraction = max(0.0, min(1.0, fraction))
+        self.onnx_runtime_progress_bar.setValue(round(fraction * 1000))
+        key = {
+            'Downloading runtime installer': 'setting_page.onnx_runtime_progress_download',
+            'Installing ONNX Runtime and ONNX ASR': 'setting_page.onnx_runtime_progress_install',
+            'Checking ONNX Runtime': 'setting_page.onnx_runtime_progress_check',
+            'ONNX Runtime is ready': 'setting_page.onnx_runtime_progress_ready',
+        }.get(message)
+        values: dict[str, str | int] = {'percent': round(fraction * 100)}
+        if key is None:
+            key = 'setting_page.onnx_runtime_progress'
+            values['message'] = message
+        setBoundText(self.onnx_runtime_status_label, key, **values)
+        self.onnx_runtime_section.refreshContentHeight()
+
+    def _onOnnxRuntimeInstallFinished(self, error: str) -> None:
+        self._onnx_runtime_installing = False
+        self._onnx_runtime_install_error = error
+        if error:
+            self._refreshOnnxRuntimeState()
+            return
+        result: dict[str, bool] = {}
+
+        def _check() -> None:
+            result['ready'] = isOnnxRuntimeReady()
+
+        def _apply() -> None:
+            if result.get('ready', False):
+                self._onnx_runtime_ready = True
+                self.onnx_runtime_progress_bar.setValue(1000)
+            else:
+                self._onnx_runtime_install_error = (
+                    'setting_page.onnx_runtime_install_incomplete'
+                )
+            self._refreshOnnxRuntimeState()
+            self._loadBeatThisSetup()
+
+        asyncTask(_check, (), self, _apply)
 
     def _addWhisperSection(self) -> None:
         self._whisper_installing = False
@@ -1405,7 +1878,10 @@ class SettingPage(QWidget):
         key = {
             'Downloading runtime installer': 'setting_page.whisper_progress_runtime_download',
             'Installing ONNX Runtime and Whisper dependencies': 'setting_page.whisper_progress_dependencies',
+            'Installing ONNX Runtime and ONNX ASR': 'setting_page.whisper_progress_dependencies',
             'Checking local runtime': 'setting_page.whisper_progress_runtime_check',
+            'Checking ONNX Runtime': 'setting_page.whisper_progress_runtime_check',
+            'ONNX Runtime is ready': 'setting_page.whisper_progress_runtime_ready',
             'Checking Whisper model': 'setting_page.whisper_progress_model_check',
             'Whisper is ready': 'setting_page.whisper_progress_ready',
         }.get(message)
@@ -1451,95 +1927,360 @@ class SettingPage(QWidget):
 
         asyncTask(_check, (), self, _apply)
 
+    def _beatThisModelTitle(self, model: BeatThisModelSpec) -> str:
+        return tr(f'setting_page.beat_this_model_{model.name}')
+
     def _addBeatSection(self) -> None:
-        self.addSection(
+        self._beat_installing = False
+        self._beat_install_error = ''
+        self._beat_hardware: OnnxRuntimeHardware | None = None
+        self._beat_ready: dict[str, bool] | None = None
+        self.beat_section = self.addSection(
             'setting_page.beat', 'setting_page.beat_description', advanced=True
         )
-
-        self.addCheckSetting(
+        self.beat_enabled_box = CheckBox()
+        bindText(self.beat_enabled_box, 'setting_page.beat_detection')
+        self.addSetting(
             'setting_page.beat_detection',
             'setting_page.beat_detection_description',
-            'beat_detection_enabled',
-            advanced=True,
-        )
-        self.addCheckSetting(
-            'setting_page.beat_detection_visual_flash',
-            'setting_page.beat_detection_visual_flash_description',
-            'beat_detection_visual_flash',
-            advanced=True,
-        )
-        self.addCheckSetting(
-            'setting_page.beat_detection_visual_lyrics',
-            'setting_page.beat_detection_visual_lyrics_description',
-            'beat_detection_visual_lyrics',
+            self.beat_enabled_box,
             advanced=True,
         )
 
-        self.addSpliter()
+        self.beat_this_card = self._createTransparentCard()
+        layout = QVBoxLayout(self.beat_this_card)
+        layout.setContentsMargins(16, 12, 16, 12)
+        layout.setSpacing(12)
+        title = QLabel()
+        bindText(title, 'setting_page.beat_this_installation')
+        title.setStyleSheet('font-weight: bold;')
+        layout.addWidget(title)
+        self.beat_this_hardware_label = QLabel()
+        self.beat_this_hardware_label.setWordWrap(True)
+        self.beat_this_runtime_label = QLabel()
+        self.beat_this_runtime_label.setWordWrap(True)
+        layout.addWidget(self.beat_this_hardware_label)
+        layout.addWidget(self.beat_this_runtime_label)
 
-        self.addNumberSetting(
-            'setting_page.beat_detection_sensitivity',
-            'setting_page.beat_detection_sensitivity_description',
-            0.1,
-            5.0,
+        model_layout = QHBoxLayout()
+        model_label = QLabel()
+        bindText(model_label, 'setting_page.beat_this_model')
+        self.beat_this_model_box = ComboBox()
+        self._refreshBeatThisModels()
+        model_layout.addWidget(model_label)
+        model_layout.addStretch(1)
+        model_layout.addWidget(self.beat_this_model_box)
+        layout.addLayout(model_layout)
+        self.beat_this_model_info = QLabel()
+        self.beat_this_model_info.setWordWrap(True)
+        self.beat_this_status_label = QLabel()
+        self.beat_this_status_label.setWordWrap(True)
+        layout.addWidget(self.beat_this_model_info)
+        layout.addWidget(self.beat_this_status_label)
+        self._subtitle_labels.extend([
+            self.beat_this_hardware_label,
+            self.beat_this_runtime_label,
+            self.beat_this_model_info,
+            self.beat_this_status_label,
+        ])
+        self.beat_this_progress_bar = ProgressBar(useAni=False)
+        self.beat_this_progress_bar.setRange(0, 1000)
+        self.beat_this_progress_bar.setValue(0)
+        self.beat_this_progress_bar.hide()
+        layout.addWidget(self.beat_this_progress_bar)
+        self.beat_this_install_button = PushButton()
+        layout.addWidget(self.beat_this_install_button, 0, Qt.AlignmentFlag.AlignRight)
+        self.addSeparateWidget(
+            self.beat_this_card,
+            advanced=True,
+            search_keys=(
+                'setting_page.beat_this_installation',
+                'setting_page.beat_detection_description',
+                'setting_page.beat_this_hardware',
+                'setting_page.beat_this_runtime',
+                'setting_page.beat_this_model',
+                'setting_page.beat_this_install',
+                *(model.name for model in BEAT_THIS_MODELS),
+                *(
+                    tr(f'setting_page.beat_this_model_{model.name}')
+                    for model in BEAT_THIS_MODELS
+                ),
+            ),
+        )
+        self._refreshBeatThisState()
+        self.beat_enabled_box.toggled.connect(self._onBeatDetectionToggled)
+        self.beat_this_model_box.currentIndexChanged.connect(
+            self._onBeatThisModelChanged
+        )
+        self.beat_this_install_button.clicked.connect(self._installBeatThis)
+        self.beatThisInstallProgress.connect(
+            self._onBeatThisInstallProgress, Qt.ConnectionType.QueuedConnection
+        )
+        self.beatThisInstallFinished.connect(
+            self._onBeatThisInstallFinished, Qt.ConnectionType.QueuedConnection
+        )
+        self._loadBeatThisSetup()
+
+    def _loadBeatThisSetup(self) -> None:
+        result: dict[str, object] = {}
+
+        def _detect() -> None:
+            hardware = getOnnxRuntimeHardware()
+            ready = {
+                model.name: isBeatThisReady(model.name) for model in BEAT_THIS_MODELS
+            }
+            result['hardware'] = hardware
+            result['ready'] = ready
+
+        def _apply() -> None:
+            hardware = result.get('hardware')
+            ready = result.get('ready')
+            if hardware is None or not isinstance(ready, dict):
+                return
+            self._beat_hardware = hardware  # type: ignore[assignment]
+            self._beat_ready = {str(name): bool(value) for name, value in ready.items()}
+            self._refreshBeatThisModels()
+            self._refreshBeatThisState()
+
+        asyncTask(_detect, (), self, _apply)
+
+    def _refreshBeatThisModels(self) -> None:
+        if not hasattr(self, 'beat_this_model_box'):
+            return
+        self.beat_this_model_box.blockSignals(True)
+        self.beat_this_model_box.clear()
+        if self._beat_hardware is None:
+            selected = cfg.beat_this_model
+            recommended_model = next(
+                (model for model in BEAT_THIS_MODELS if model.name == selected),
+                None,
+            )
+            if recommended_model is None:
+                recommended_model = BEAT_THIS_MODELS[0]
+        else:
+            recommended_model = getBeatThisModel('auto')
+        label = tr(
+            'setting_page.beat_this_model_auto',
+            model=self._beatThisModelTitle(recommended_model),
+        )
+        ready_map = self._beat_ready or {}
+        if ready_map.get(recommended_model.name, False):
+            label = tr('setting_page.beat_this_model_installed', model=label)
+        self.beat_this_model_box.addItem(label, userData='auto')
+        for model in BEAT_THIS_MODELS:
+            label = self._beatThisModelTitle(model)
+            if ready_map.get(model.name, False):
+                label = tr('setting_page.beat_this_model_installed', model=label)
+            self.beat_this_model_box.addItem(label, userData=model.name)
+        self.beat_this_model_box.setCurrentIndex(
+            max(0, self.beat_this_model_box.findData(cfg.beat_this_model))
+        )
+        self.beat_this_model_box.blockSignals(False)
+
+    def _refreshBeatThisState(self) -> None:
+        if not hasattr(self, 'beat_this_hardware_label'):
+            return
+        if self._beat_hardware is None:
+            self.beat_this_hardware_label.setText('Detecting audio hardware...')
+            self.beat_this_runtime_label.setText('')
+            self.beat_this_model_info.setText('')
+            self.beat_this_status_label.setText('')
+            self.beat_enabled_box.blockSignals(True)
+            self.beat_enabled_box.setChecked(False)
+            self.beat_enabled_box.blockSignals(False)
+            self.beat_enabled_box.setEnabled(False)
+            self.beat_this_model_box.setEnabled(False)
+            self.beat_this_install_button.setEnabled(False)
+            self.beat_section.refreshContentHeight()
+            return
+        model = getBeatThisModel(cfg.beat_this_model)
+        ready = (self._beat_ready or {}).get(model.name, False)
+        hardware = self._beat_hardware
+        setBoundText(
+            self.beat_this_hardware_label,
+            'setting_page.beat_this_hardware_value',
+            description=hardware.description,
+        )
+        setBoundText(
+            self.beat_this_runtime_label,
+            'setting_page.beat_this_runtime_value',
+            runtime=hardware.runtime_label,
+        )
+        setBoundText(
+            self.beat_this_model_info,
+            'setting_page.beat_this_model_info',
+            model=self._beatThisModelTitle(model),
+            size=model.size_mb,
+            ram=model.ram_gb,
+            speed=tr(f'setting_page.beat_this_speed_{model.speed}'),
+            quality=tr(f'setting_page.beat_this_quality_{model.quality}'),
+        )
+        self.beat_enabled_box.blockSignals(True)
+        self.beat_enabled_box.setChecked(cfg.beat_detection_enabled and ready)
+        self.beat_enabled_box.blockSignals(False)
+        self.beat_enabled_box.setEnabled(ready and not self._beat_installing)
+        self.beat_enabled_box.setToolTip(
+            tr('setting_page.beat_detection_description')
+            if not ready or self._beat_installing
+            else ''
+        )
+        self.beat_this_model_box.setEnabled(not self._beat_installing)
+        self.beat_this_install_button.setEnabled(
+            not ready and not self._beat_installing
+        )
+        if self._beat_installing:
+            button_key = 'setting_page.beat_this_installing'
+        elif self._beat_install_error:
+            button_key = 'setting_page.beat_this_retry'
+            setBoundText(
+                self.beat_this_status_label,
+                'setting_page.beat_this_install_failed',
+                error=tr(self._beat_install_error),
+            )
+        elif ready:
+            button_key = 'setting_page.beat_this_installed'
+            setBoundText(self.beat_this_status_label, 'setting_page.beat_this_ready')
+        else:
+            button_key = 'setting_page.beat_this_install'
+            setBoundText(
+                self.beat_this_status_label,
+                'setting_page.beat_this_install_required',
+            )
+        setBoundText(self.beat_this_install_button, button_key)
+        self.beat_section.refreshContentHeight()
+
+    def _onBeatDetectionToggled(self, enabled: bool) -> None:
+        cfg.beat_detection_enabled = enabled
+        self._refreshBeatThisState()
+        scheduleConfigSave()
+        if self.ctx.playing_manager is not None:
+            self.ctx.playing_manager.updateBeatThis()
+
+    def _addBeatEffectsSection(self) -> None:
+        self.beat_effects_section = self.addSection(
+            'setting_page.beat_effects',
+            'setting_page.beat_effects_description',
+            advanced=True,
+        )
+        self.beat_bg_flash_box = CheckBox()
+        bindText(self.beat_bg_flash_box, 'setting_page.beat_effect_bg_flash')
+        self.beat_bg_flash_box.setChecked(cfg.beat_effect_bg_flash_enabled)
+        self.addSetting(
+            'setting_page.beat_effect_bg_flash',
+            'setting_page.beat_effect_bg_flash_description',
+            self.beat_bg_flash_box,
+            advanced=True,
+        )
+        self.beat_bg_flash_intensity_card = self.addNumberSetting(
+            'setting_page.beat_effect_bg_flash_intensity',
+            'setting_page.beat_effect_bg_flash_intensity_description',
+            0,
+            1,
             0.05,
-            'beat_detection_sensitivity',
+            'beat_effect_bg_flash_intensity',
+            self._onBeatEffectChanged,
             advanced=True,
         )
-        self.addNumberSetting(
-            'setting_page.beat_detection_smoothing',
-            'setting_page.beat_detection_smoothing_description',
-            0.0,
-            0.99,
-            0.01,
-            'beat_detection_smoothing',
-            advanced=True,
+        self.beat_bg_flash_intensity_card.setEnabled(
+            cfg.beat_effect_bg_flash_enabled
         )
-        self.addNumberSetting(
-            'setting_page.beat_detection_hop_seconds',
-            'setting_page.beat_detection_hop_seconds_description',
-            0.005,
-            0.05,
-            0.001,
-            'beat_detection_hop_seconds',
-            advanced=True,
-        )
-        self.addNumberSetting(
-            'setting_page.beat_detection_min_interval',
-            'setting_page.beat_detection_min_interval_description',
-            0.08,
-            1.0,
-            0.01,
-            'beat_detection_min_interval',
-            advanced=True,
-        )
-        self.addNumberSetting(
-            'setting_page.beat_detection_point_threshold',
-            'setting_page.beat_detection_point_threshold_description',
-            0.01,
-            1.0,
-            0.01,
-            'beat_detection_point_threshold',
-            advanced=True,
-        )
-        self.addNumberSetting(
-            'setting_page.beat_detection_low_hz',
-            'setting_page.beat_detection_low_hz_description',
-            20,
-            500,
-            10,
-            'beat_detection_low_hz',
-            advanced=True,
-        )
-        self.addNumberSetting(
-            'setting_page.beat_detection_high_hz',
-            'setting_page.beat_detection_high_hz_description',
-            100,
-            4000,
-            10,
-            'beat_detection_high_hz',
-            advanced=True,
-        )
+        self.beat_bg_flash_box.toggled.connect(self._onBeatBgFlashToggled)
+
+    def _onBeatBgFlashToggled(self, enabled: bool) -> None:
+        cfg.beat_effect_bg_flash_enabled = enabled
+        self.beat_bg_flash_intensity_card.setEnabled(enabled)
+        self._onBeatEffectChanged()
+
+    def _onBeatEffectChanged(self, *_args: object) -> None:
+        scheduleConfigSave()
+        if getattr(self.ctx, 'main_window', None) is not None:
+            event_bus.emit(Events.BACKGROUND_RATIO_CHANGED)
+
+    def _onBeatThisModelChanged(self, _index: int) -> None:
+        cfg.beat_this_model = str(self.beat_this_model_box.currentData())
+        self._beat_install_error = ''
+        self.beat_this_progress_bar.hide()
+        self._refreshBeatThisState()
+        scheduleConfigSave()
+        if self.ctx.playing_manager is not None:
+            self.ctx.playing_manager.updateBeatThis()
+
+    def _installBeatThis(self) -> None:
+        model = getBeatThisModel(cfg.beat_this_model)
+        if self._beat_installing or (self._beat_ready or {}).get(model.name, False):
+            return
+        model_name = model.name
+        self._beat_installing = True
+        self._beat_install_error = ''
+        self.beat_this_progress_bar.setValue(0)
+        self.beat_this_progress_bar.show()
+        setBoundText(self.beat_this_status_label, 'setting_page.beat_this_installing')
+        self._refreshBeatThisState()
+
+        def _progress(message: str, fraction: float) -> None:
+            if shiboken6.isValid(self):
+                self.beatThisInstallProgress.emit(message, fraction)
+
+        def _install() -> None:
+            error = ''
+            try:
+                installBeatThis(model_name, _progress)
+            except Exception as e:
+                self._logger.exception(e)
+                error = str(e) or type(e).__name__
+            if shiboken6.isValid(self):
+                self.beatThisInstallFinished.emit(error)
+
+        asyncTask(_install, (), self._mwindow)
+
+    def _onBeatThisInstallProgress(self, message: str, fraction: float) -> None:
+        if not self._beat_installing:
+            return
+        fraction = max(0.0, min(1.0, fraction))
+        self.beat_this_progress_bar.setValue(round(fraction * 1000))
+        key = {
+            'Downloading runtime installer': 'setting_page.onnx_runtime_progress_download',
+            'Installing ONNX Runtime and ONNX ASR': 'setting_page.onnx_runtime_progress_install',
+            'Checking ONNX Runtime': 'setting_page.onnx_runtime_progress_check',
+            'ONNX Runtime is ready': 'setting_page.onnx_runtime_progress_ready',
+            'Downloading Beat This model': 'setting_page.beat_this_progress_model_download',
+            'Checking Beat This model': 'setting_page.beat_this_progress_model_check',
+            'Beat This is ready': 'setting_page.beat_this_progress_ready',
+        }.get(message)
+        values: dict[str, str | int] = {'percent': round(fraction * 100)}
+        if key is None:
+            key = 'setting_page.beat_this_progress'
+            values['message'] = message
+        setBoundText(self.beat_this_status_label, key, **values)
+        self.beat_section.refreshContentHeight()
+
+    def _onBeatThisInstallFinished(self, error: str) -> None:
+        self._beat_installing = False
+        self._beat_install_error = error
+        if error:
+            self._refreshBeatThisState()
+            return
+        model = getBeatThisModel(cfg.beat_this_model)
+        result: dict[str, bool] = {}
+
+        def _check() -> None:
+            result['ready'] = isBeatThisReady(model.name)
+
+        def _apply() -> None:
+            if result.get('ready', False):
+                if self._beat_ready is None:
+                    self._beat_ready = {}
+                self._beat_ready[model.name] = True
+                self.beat_this_progress_bar.setValue(1000)
+                self._refreshBeatThisModels()
+            else:
+                self._beat_install_error = 'setting_page.beat_this_install_incomplete'
+            self._refreshOnnxRuntimeState()
+            self._refreshBeatThisState()
+            if self.ctx.playing_manager is not None:
+                self.ctx.playing_manager.updateBeatThis()
+
+        asyncTask(_check, (), self, _apply)
 
     def _addLlmSection(self) -> None:
         self.addSection(
@@ -1590,9 +2331,9 @@ class SettingPage(QWidget):
             search_keys=('setting_page.connection',),
         )
 
-        self.sent_label = NumberViewer(self.ctx.harmony_font_family, self.ctx)
-        self.received_label = NumberViewer(self.ctx.harmony_font_family, self.ctx)
-        self.latency_label = NumberViewer(self.ctx.harmony_font_family, self.ctx)
+        self.sent_label = NumberViewer(self.ctx)
+        self.received_label = NumberViewer(self.ctx)
+        self.latency_label = NumberViewer(self.ctx)
 
         self.status_widget = QWidget()
         status_layout = QHBoxLayout()
@@ -1753,6 +2494,8 @@ class SettingPage(QWidget):
                 visible = visible and cfg.lyrics_animation_type == 'scrolling'
             if widget is self.status_widget:
                 visible = visible and self._ws_connected
+            if widget is self.font_panel:
+                visible = visible and self.font_button.isChecked()
             if terms:
                 context_keys = keys
                 if section is not None:
@@ -1811,7 +2554,7 @@ class SettingPage(QWidget):
         onChanged: Callable[[float], None] | None = None,
         advanced: bool = False,
     ) -> CardWidget:
-        box = SettableNumberViewer(self.ctx.harmony_font_family, self.ctx)
+        box = SettableNumberViewer(self.ctx)
         box.setRange(min, max_v)
         box.setSingleStep(step)
         box.setValue(getattr(cfg, configurationName))

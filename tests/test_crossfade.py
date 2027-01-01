@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import sys
+import tempfile
 import unittest
+from concurrent.futures import Future
 from pathlib import Path
 from typing import override
 from unittest.mock import Mock, patch
@@ -11,8 +13,15 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 
 from core.audio_player import AudioPlayer, PatchedAudioSegment
+from core.beat_this import BeatThisResult
 from core.config import cfg
-from core.crossfade import CrossFadeInfo, _analyze_rhythm, _limit_samples, getCrossfade
+from core.crossfade import (
+    CrossFadeInfo,
+    _analyze_rhythm,
+    _build_fades,
+    _limit_samples,
+    getCrossfade,
+)
 from core.free_threaded_worker import _crossfade
 from core.playing_manager import PlayingManager
 
@@ -214,6 +223,229 @@ class CrossfadeTests(unittest.TestCase):
                     atol=1e-6,
                 )
 
+    def testBeatThisAlignsBarStartsAcrossSilenceAndStreamOffset(self) -> None:
+        current = segment(np.where(self.time < 13.5, self.first, 0))
+        following = segment(np.where(self.time < 0.7, 0, self.second))
+        left = tuple(86.12 + i * 0.5 for i in range(27))
+        for bpm in (120, 124):
+            right = tuple(0.91 + i * 60 / bpm for i in range(27))
+            with (
+                self.subTest(bpm=bpm),
+                patch('core.crossfade._analyze_rhythm', side_effect=AssertionError),
+                patch('core.crossfade._build_fades', wraps=_build_fades) as fade,
+            ):
+                info = getCrossfade(
+                    current,
+                    following,
+                    current_duration_seconds=100,
+                    curve='smart',
+                    output_rate=24000,
+                    beat_grids=((left, left[1::4]), (right, right[::4])),
+                )
+                self.assertAlmostEqual(info.target_speed, bpm / 120)
+                _, _, frames, center = fade.call_args.args
+                anchor = info.fade_seconds - frames * (1 - center) / info.sample_rate
+                ramp_time = (center - 0.2) * frames / info.sample_rate
+                advance = (info.target_speed - 1) * ramp_time
+                source = info.start_seconds + anchor + advance
+                self.assertLess(min(abs(t - source) for t in left[1::4]), 1 / 24000)
+                self.assertLess(min(abs(t - anchor) for t in right[::4]), 1 / 24000)
+                self.assertEqual(info.end_seconds, info.fade_seconds)
+                self.assertTrue(np.isfinite(info.samples).all())
+
+    def testDistantTemposMeetOnOneDownbeatAtOriginalSpeed(self) -> None:
+        current, following = segment(self.first), segment(self.second)
+        left = tuple(0.12 + i * 0.5 for i in range(28))
+        right = tuple(0.3 + i * 0.625 for i in range(22))
+        for curve in ('smart', 'linear', 'sigmoid', 'equal_power'):
+            for beats_per_bar in (3, 4):
+                with (
+                    self.subTest(curve=curve, beats_per_bar=beats_per_bar),
+                    patch('core.crossfade._build_fades', wraps=_build_fades) as fade,
+                ):
+                    info = getCrossfade(
+                        current,
+                        following,
+                        max_duration=5,
+                        curve=curve,
+                        beat_grids=((left, left[::4]), (right, right[::beats_per_bar])),
+                    )
+                    self.assertEqual(info.transition_type, 'bar_match')
+                    self.assertEqual(info.target_speed, 1.0)
+                    self.assertLessEqual(info.fade_seconds, 5)
+                    out_gain, in_gain = _build_fades(*fade.call_args.args)
+                    handoff = int(np.argmin(abs(out_gain - in_gain))) / info.sample_rate
+                    self.assertAlmostEqual(
+                        handoff, right[beats_per_bar], delta=1 / 16000
+                    )
+                    self.assertAlmostEqual(
+                        info.start_seconds + handoff, left[24], delta=1 / 16000
+                    )
+                    self.assertTrue(np.isfinite(info.samples).all())
+
+    def testSmartBarMatchLeavesRoomOnBothSidesOfTheDownbeat(self) -> None:
+        left = tuple(0.2 + i * 0.6 for i in range(23))
+        right = tuple(i * 0.45 for i in range(31))
+        with patch('core.crossfade._build_fades', wraps=_build_fades) as fade:
+            info = getCrossfade(
+                segment(self.first),
+                segment(self.second),
+                curve='smart',
+                beat_grids=((left, left[2::4]), (right, right[::4])),
+            )
+        self.assertEqual(info.transition_type, 'bar_match')
+        self.assertEqual(info.target_speed, 1.0)
+        self.assertGreater(info.fade_seconds, 5)
+        out_gain, in_gain = _build_fades(*fade.call_args.args)
+        overlap = np.count_nonzero(np.minimum(out_gain, in_gain) >= 0.25)
+        self.assertGreater(overlap, info.sample_rate * 2.5)
+
+    def testSmartBarMatchAvoidsSimultaneousBreaksBeforeTheDownbeat(self) -> None:
+        left = tuple(0.5 * i for i in range(28))
+        right = tuple(0.4 + i * 0.6 for i in range(23))
+        current = np.where((self.time >= 9.5) & (self.time < 10), 0, self.first)
+        following = np.where((self.time >= 2.3) & (self.time < 2.8), 0, self.second)
+        info = getCrossfade(
+            segment(current),
+            segment(following),
+            curve='smart',
+            max_duration=10,
+            beat_grids=((left, (8.0, 10.0)), (right, (2.8, 5.2))),
+        )
+        self.assertEqual(info.transition_type, 'bar_match')
+        self.assertGreater(info.fade_seconds, 8)
+        self.assertLessEqual(info.fade_seconds, 10)
+        self.assertGreater(np.min(levels(info)), 0.08)
+
+    def testDistantTemposDoNotInventMissingOrUnreachableDownbeats(self) -> None:
+        current, following = segment(self.first), segment(self.second)
+        left = tuple(0.12 + i * 0.5 for i in range(28))
+        right = tuple(0.3 + i * 0.625 for i in range(22))
+        for strong in ((), right[12::4]):
+            info = getCrossfade(
+                current,
+                following,
+                max_duration=5,
+                curve='smart',
+                beat_grids=((left, left[::4]), (right, strong)),
+            )
+            self.assertEqual(info.transition_type, 'smart_crossfade')
+            self.assertEqual(info.target_speed, 1.0)
+            self.assertLessEqual(info.fade_seconds, 5)
+
+    def testBeatThisGridSeparatesCachedMixesAndRejectsBadData(self) -> None:
+        current, following = segment(self.first), segment(self.second)
+        beats = tuple(0.12 + i * 0.5 for i in range(28))
+        grid = beats, beats[::4]
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch('core.crossfade._CROSSFADE_CACHE_DIR', directory),
+        ):
+            baseline = getCrossfade(
+                current, following, current_song_id='a', next_song_id='b'
+            )
+            starts = []
+            for shift in (0.1, 0.2):
+                other = tuple(t + shift for t in beats)
+                info = getCrossfade(
+                    current,
+                    following,
+                    current_song_id='a',
+                    next_song_id='b',
+                    beat_grids=(grid, (other, other[::4])),
+                )
+                starts.append(info.start_seconds)
+                self.assertEqual(info.transition_type, 'beat_cut')
+            self.assertEqual(len(set(starts)), 2)
+            self.assertEqual(len(list(Path(directory).glob('*.json'))), 3)
+        for bad in ((), (0.2, 0.7), (0.1, 0.3, 1.3, 1.4, 2.0)):
+            info = getCrossfade(current, following, beat_grids=(grid, (bad, ())))
+            np.testing.assert_array_equal(info.samples, baseline.samples)
+        disabled = getCrossfade(
+            current, following, beat_grids=(grid, grid), tempo_match=False
+        )
+        np.testing.assert_array_equal(disabled.samples, baseline.samples)
+
+    def testBeatSettingRefreshKeepsImminentTransitionAndActiveDownload(self) -> None:
+        manager = PlayingManager(None)
+        self.addCleanup(manager.shutdownWorkers)
+        manager.ctx = Mock()
+        player = manager.ctx.player
+        player.getLength.return_value = 100
+        manager._preload_triggered = True
+        manager._queued_selection = Mock()
+        with (
+            patch.multiple(cfg, enable_crossfade=True, crossfade_max_duration=24),
+            patch.object(manager, 'preloadNextSong') as preload,
+        ):
+            player.getPosition.return_value = 95
+            manager.refreshCrossfade()
+            player.getPosition.return_value = 10
+            manager._preload_download_song_id = '2'
+            manager.refreshCrossfade()
+            player.cancelQueuedTrack.assert_not_called()
+            preload.assert_not_called()
+            manager._preload_download_song_id = None
+            manager.refreshCrossfade()
+            player.cancelQueuedTrack.assert_called_once()
+            preload.assert_called_once()
+
+    def testManagerReusesCurrentJobAndPassesBeatsToBothRenderers(self) -> None:
+        manager = PlayingManager(None)
+        self.addCleanup(manager.shutdownWorkers)
+        manager.current_song = Mock(id='1', content_cache_hash='a')
+        next_song = Mock(id='2', content_cache_hash='b')
+        left = tuple(0.12 + i * 0.5 for i in range(28))
+        right = tuple(0.28 + i * 0.48 for i in range(28))
+        job: Future[BeatThisResult | None] = Future()
+        job.set_result(BeatThisResult('final0', 14, left, left[::4], ()))
+        manager._beat_jobs[('final0', '1')] = job
+        current, following = segment(self.first), segment(self.second)
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch('core.crossfade._CROSSFADE_CACHE_DIR', directory),
+            patch.multiple(
+                cfg,
+                enable_crossfade=True,
+                beat_detection_enabled=True,
+                beat_this_model='final0',
+                crossfade_use_beat_this=True,
+                crossfade_tempo_match=True,
+            ),
+            patch(
+                'core.playing_manager.analyzeBeatThis',
+                return_value=BeatThisResult('final0', 14, right, right[::4], ()),
+            ) as analyze,
+            patch.object(manager._ft_worker, 'call', return_value=None) as worker,
+        ):
+            info = manager._computeCrossfadeInfo(
+                current, following, 'a', 'b', next_song=next_song
+            )
+            assert info is not None
+            self.assertAlmostEqual(info.target_speed, 0.5 / 0.48)
+            self.assertIs(analyze.call_args.args[0], next_song)
+            self.assertIsNone(manager.beatThisResult)
+            payload = worker.call_args.args[1]
+            payload['current_song_id'] = None
+            self.assertEqual(_crossfade(payload)['samples'], info.samples.tobytes())
+            for key in (
+                'beat_detection_enabled',
+                'crossfade_use_beat_this',
+                'crossfade_tempo_match',
+            ):
+                with self.subTest(key=key), patch.object(cfg, key, False):
+                    manager._computeCrossfadeInfo(
+                        current, following, 'a', 'b', next_song=next_song
+                    )
+                    self.assertIsNone(worker.call_args.args[1]['beat_grids'])
+            analyze.assert_called_once()
+            analyze.side_effect = RuntimeError('analysis failed')
+            fallback = manager._computeCrossfadeInfo(
+                current, following, 'a', 'b', next_song=next_song
+            )
+            assert fallback is not None
+            self.assertEqual(fallback.transition_type, 'smart_crossfade')
+
     def testBassOnsetsSurviveSustainedAccompaniment(self) -> None:
         for bpm in (84, 120, 124, 136):
             with self.subTest(bpm=bpm):
@@ -269,30 +501,27 @@ class CrossfadeTests(unittest.TestCase):
     def testWorkerUsesSameFramesWithFloatWindow(self) -> None:
         current = segment(self.first)
         following = segment(self.second)
-        with patch('core.crossfade.BeatDetector') as detector:
-            detector.return_value.getRhythm.return_value = (0, 0, 0)
-            result = _crossfade({
-                'current': current.raw_data,
-                'next': following.raw_data,
-                'current_sample_rate': 16000,
-                'next_sample_rate': 16000,
-                'current_channels': 1,
-                'next_channels': 1,
-                'bpm_window': 4.0,
-                'output_rate': 24000,
-                'curve': 'smart',
-                'key_match': True,
-            })
-            self.assertTrue(detector.return_value.process.called)
-            info = getCrossfade(
-                current,
-                following,
-                crossfade_strength=1,
-                bpm_window=4,
-                curve='smart',
-                output_rate=24000,
-                agc=True,
-            )
+        result = _crossfade({
+            'current': current.raw_data,
+            'next': following.raw_data,
+            'current_sample_rate': 16000,
+            'next_sample_rate': 16000,
+            'current_channels': 1,
+            'next_channels': 1,
+            'bpm_window': 4.0,
+            'output_rate': 24000,
+            'curve': 'smart',
+            'key_match': True,
+        })
+        info = getCrossfade(
+            current,
+            following,
+            crossfade_strength=1,
+            bpm_window=4,
+            curve='smart',
+            output_rate=24000,
+            agc=True,
+        )
         self.assertEqual(result['sample_rate'], 24000)
         self.assertEqual(result['samples_shape'], info.samples.shape)
         self.assertEqual(result['samples'], info.samples.tobytes())

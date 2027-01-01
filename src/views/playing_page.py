@@ -8,6 +8,7 @@ import traceback
 
 from core import theme
 from core.app_context import AppContext
+from core.beat_effects import backgroundFlashAmount, flashWhite
 from core.color import mixColor
 from core.config import cfg
 from core.config import scheduleConfigSave
@@ -55,12 +56,12 @@ from qfluentwidgets import (
     Slider,
     SubtitleLabel,
     PillToolButton,
-    TitleLabel,
 )
 from views.error_popup import ErrorPopupWindow
 from views.lyrics_viewer import LyricsViewer
 from views.image_label import SImageLabel
 from views.quality_dialog import QualityDialog
+from views.scroll_label import ScrollingLabel, ScrollingTitleLabel
 from views.song_card import DummyCard
 
 
@@ -413,8 +414,6 @@ class PlayingPage(QWidget):
 
         contents_layout = QVBoxLayout()
 
-        ali = Qt.AlignmentFlag
-
         top_layout = QVBoxLayout()
         topleft_layout = QVBoxLayout()
         topleft_widget = QWidget()
@@ -427,23 +426,19 @@ class PlayingPage(QWidget):
         self.ring.hide()
         top_layout.addWidget(self.ring)
         top_layout.addWidget(self.img_label)
-        self.title_label = TitleLabel()
-        self.artists_label = QLabel()
+        self.title_label = ScrollingTitleLabel()
+        self.artists_label = ScrollingLabel()
         self.title_label.setSizePolicy(
             QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
         )
         self.artists_label.setSizePolicy(
             QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
         )
-        self.title_label.setAlignment(ali.AlignLeft | ali.AlignTop)
-        self.artists_label.setAlignment(ali.AlignLeft | ali.AlignTop)
         topleft_layout.addWidget(self.title_label)
         topleft_layout.addWidget(self.artists_label)
         topleft_layout.addSpacerItem(
             QSpacerItem(0, 0, QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
         )
-        self.artists_label.setWordWrap(True)
-        self.title_label.setWordWrap(True)
         top_layout.addWidget(topleft_widget)
 
         contents_widget = QWidget()
@@ -459,6 +454,7 @@ class PlayingPage(QWidget):
         self.setLayout(global_layout)
 
         self.bg_color = QColor(0, 0, 0) if isDark() else QColor(255, 255, 255)
+        self._last_beat_flash = 0.0
         self._cover_image: QImage | None = None
         self._cover_png_bytes = b''
 
@@ -571,6 +567,10 @@ class PlayingPage(QWidget):
         )
         if self.buttons_expand.is_animating:
             self.updateButtonPositions()
+        flash = backgroundFlashAmount(self.ctx)
+        if flash > 0.0 or self._last_beat_flash > 0.0:
+            self._last_beat_flash = flash
+            self.update()
 
     def resizeEvent(self, event: QResizeEvent) -> None:
         self.updateButtonPositions()
@@ -1019,7 +1019,9 @@ class PlayingPage(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(self.bg_color)
+        painter.setBrush(
+            flashWhite(self.bg_color, backgroundFlashAmount(self.ctx))
+        )
         r = self.rect()
         painter.drawRoundedRect(r, 10, 10)
         painter.drawRect(QRect(r.x() + 10, r.y(), r.width() - 10, r.height()))

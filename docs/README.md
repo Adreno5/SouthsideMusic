@@ -184,7 +184,9 @@ Drag the progress line to seek after the track is ready. Open the queue panel to
 
 ### Handoff and Crossfade
 
-The `smart` curve analyzes the audio waveform, loudness, timbre, bass, and beat pattern to choose a handoff point and duration. If the next track opens with silence, the current track keeps playing over it. Crossfade timing does not read lyrics or require an additional model.
+The `smart` curve analyzes loudness, timbre, bass, and beat patterns to choose a handoff point and duration. If the next track opens with silence, the current track keeps playing over it. Crossfade timing does not read lyrics.
+
+The advanced setting **Use Beat This! output for beat alignment** defaults to on. With tempo matching and Beat This! detection enabled, the player analyzes the next track during preload. For similar tempos, it makes small speed adjustments to align beats. For widely different tempos, both tracks keep their original speed and the player lines up a single pair of downbeats at the handoff. If no suitable pair is available, the usual fade applies. If the option is off, the model is unavailable, or there are too few reliable beats, tempo matching uses the waveform.
 
 With tempo matching enabled, clear beats at similar tempos are aligned. The `smart` curve also hands off the bass separately. Gain compensation smooths local dips and swells. Advanced settings control strength, curve, maximum duration, and BPM analysis window. Lyric handoff controls the lyrics display. Disable crossfade to preserve the original track boundaries.
 

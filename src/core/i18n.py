@@ -891,6 +891,14 @@ TRANSLATIONS: dict[str, list[str]] = {
     ],
     'setting_page.language': ['Language', 'Language(语言)'],
     'setting_page.language_easy': ['Language', '语言'],
+    'setting_page.font': ['Font', '字体'],
+    'setting_page.font_desc': [
+        'Choose a font for the interface and lyrics.',
+        '选择界面和歌词使用的字体。',
+    ],
+    'setting_page.font_search': ['Search fonts', '搜索字体'],
+    'setting_page.font_empty': ['No matching fonts', '没有找到匹配的字体'],
+    'setting_page.font_reset': ['Restore default', '恢复默认'],
     'setting_page.language_and_application_behavior': [
         'Language and application behavior.',
         '语言和应用行为。',
@@ -989,6 +997,14 @@ TRANSLATIONS: dict[str, list[str]] = {
     'setting_page.crossfade_tempo_match_description': [
         'align beats and ease small tempo differences when both tracks have a clear pulse',
         '两首歌的节拍都清晰时对齐鼓点，只微调接近的速度',
+    ],
+    'setting_page.crossfade_use_beat_this': [
+        'Use Beat This! output for beat alignment',
+        '使用 Beat This! 输出进行节拍对齐',
+    ],
+    'setting_page.crossfade_use_beat_this_description': [
+        'With beat detection and tempo matching enabled, align the first beat of each bar when possible. Otherwise use the audio waveform.',
+        '需开启节拍检测和匹配交叉淡化速度。优先对齐两首歌的小节第一拍，缺少拍点时按波形估拍。',
     ],
     'setting_page.crossfade_agc': [
         'Crossfade Gain Compensation',
@@ -1345,54 +1361,148 @@ TRANSLATIONS: dict[str, list[str]] = {
         'Downloading Whisper {model}: {filename} · {percent}%',
         '正在下载 Whisper {model}：{filename} · {percent}%',
     ],
-    'setting_page.beat_detection': ['Beat Detection', 'Beat 检测'],
+    'setting_page.whisper_progress_runtime_ready': [
+        'ONNX Runtime is ready · {percent}%',
+        'ONNX 运行时已就绪 · {percent}%',
+    ],
+    'setting_page.onnx_runtime': ['ONNX Runtime', 'ONNX 运行时'],
+    'setting_page.onnx_runtime_description': [
+        'Shared runtime used by Whisper and Beat This!.',
+        '供 Whisper 与 Beat This! 共用的运行时。',
+    ],
+    'setting_page.onnx_runtime_installation': [
+        'Shared runtime installation',
+        '共享运行时安装',
+    ],
+    'setting_page.onnx_runtime_hardware': ['Hardware information', '硬件信息'],
+    'setting_page.onnx_runtime_hardware_value': [
+        'Hardware information: {description}',
+        '硬件信息：{description}',
+    ],
+    'setting_page.onnx_runtime_runtime': ['Selected runtime', '选择的运行时'],
+    'setting_page.onnx_runtime_runtime_value': [
+        'Runtime: {runtime}',
+        '运行时：{runtime}',
+    ],
+    'setting_page.onnx_runtime_status_ready': [
+        'ONNX Runtime is ready',
+        'ONNX 运行时已就绪',
+    ],
+    'setting_page.onnx_runtime_status_required': [
+        'The shared ONNX Runtime is not installed yet.',
+        '共享 ONNX 运行时尚未安装。',
+    ],
+    'setting_page.onnx_runtime_install': [
+        'Install ONNX Runtime',
+        '安装 ONNX Runtime',
+    ],
+    'setting_page.onnx_runtime_installing': ['Installing…', '正在安装…'],
+    'setting_page.onnx_runtime_installed': ['Installed', '已安装'],
+    'setting_page.onnx_runtime_retry': ['Retry installation', '重试安装'],
+    'setting_page.onnx_runtime_install_failed': [
+        'Installation failed: {error}',
+        '安装失败：{error}',
+    ],
+    'setting_page.onnx_runtime_install_incomplete': [
+        'Runtime validation did not complete. Retry installation.',
+        '运行时校验未完成，请重试安装。',
+    ],
+    'setting_page.onnx_runtime_progress': [
+        '{message} · {percent}%',
+        '{message} · {percent}%',
+    ],
+    'setting_page.onnx_runtime_progress_download': [
+        'Downloading runtime installer · {percent}%',
+        '正在下载运行时安装程序 · {percent}%',
+    ],
+    'setting_page.onnx_runtime_progress_install': [
+        'Installing ONNX Runtime · {percent}%',
+        '正在安装 ONNX Runtime · {percent}%',
+    ],
+    'setting_page.onnx_runtime_progress_check': [
+        'Checking ONNX Runtime · {percent}%',
+        '正在检查 ONNX Runtime · {percent}%',
+    ],
+    'setting_page.onnx_runtime_progress_ready': [
+        'ONNX Runtime is ready · {percent}%',
+        'ONNX Runtime 已就绪 · {percent}%',
+    ],
+    'setting_page.beat_this_installation': [
+        'Beat This! installation',
+        'Beat This! 安装',
+    ],
+    'setting_page.beat_this_hardware': ['Hardware information', '硬件信息'],
+    'setting_page.beat_this_hardware_value': [
+        'Hardware information: {description}',
+        '硬件信息：{description}',
+    ],
+    'setting_page.beat_this_runtime': ['Shared ONNX runtime', '共享 ONNX 运行时'],
+    'setting_page.beat_this_runtime_value': [
+        'Shared ONNX runtime: {runtime}',
+        '共享 ONNX 运行时：{runtime}',
+    ],
+    'setting_page.beat_this_model': ['Beat This! model', 'Beat This! 模型'],
+    'setting_page.beat_this_model_auto': [
+        'Auto (recommended: {model})',
+        '自动（推荐：{model}）',
+    ],
+    'setting_page.beat_this_model_installed': [
+        '{model} · Installed',
+        '{model} · 已安装',
+    ],
+    'setting_page.beat_this_model_final0': ['Final0 · Full', 'Final0 · 完整版'],
+    'setting_page.beat_this_model_small0': ['Small0 · Light', 'Small0 · 轻量版'],
+    'setting_page.beat_this_model_info': [
+        '{model} · Download: {size} MB · Recommended RAM: {ram} GB · Speed: {speed} · Quality: {quality}',
+        '{model} · 下载大小：{size} MB · 推荐内存：{ram} GB · 速度：{speed} · 质量：{quality}',
+    ],
+    'setting_page.beat_this_speed_fast': ['Fast', '快'],
+    'setting_page.beat_this_speed_medium': ['Medium', '中等'],
+    'setting_page.beat_this_quality_good': ['Good', '良好'],
+    'setting_page.beat_this_quality_high': ['High', '高'],
+    'setting_page.beat_this_install_required': [
+        'The runtime or selected model is not installed yet.',
+        '运行时或所选模型尚未安装。',
+    ],
+    'setting_page.beat_this_install': [
+        'Install runtime and model',
+        '安装运行时和模型',
+    ],
+    'setting_page.beat_this_installing': ['Installing…', '正在安装…'],
+    'setting_page.beat_this_installed': ['Installed', '已安装'],
+    'setting_page.beat_this_ready': ['Beat This! is ready', 'Beat This! 已就绪'],
+    'setting_page.beat_this_retry': ['Retry installation', '重试安装'],
+    'setting_page.beat_this_install_failed': [
+        'Installation failed: {error}',
+        '安装失败：{error}',
+    ],
+    'setting_page.beat_this_install_incomplete': [
+        'Model validation did not complete. Retry installation.',
+        '模型校验未完成，请重试安装。',
+    ],
+    'setting_page.beat_this_progress': [
+        '{message} · {percent}%',
+        '{message} · {percent}%',
+    ],
+    'setting_page.beat_this_progress_model_download': [
+        'Downloading Beat This model · {percent}%',
+        '正在下载 Beat This 模型 · {percent}%',
+    ],
+    'setting_page.beat_this_progress_model_check': [
+        'Checking Beat This model · {percent}%',
+        '正在检查 Beat This 模型 · {percent}%',
+    ],
+    'setting_page.beat_this_progress_ready': [
+        'Beat This! is ready · {percent}%',
+        'Beat This! 已就绪 · {percent}%',
+    ],
+    'setting_page.beat_detection': [
+        'Enable Beat This! beat detection',
+        '启用 Beat This! 节拍检测',
+    ],
     'setting_page.beat_detection_description': [
-        'Enable beat intensity estimation from low-frequency FFT energy',
-        '根据低频 FFT 能量估算节拍强度',
-    ],
-    'setting_page.beat_detection_sensitivity': ['Beat Sensitivity', '节拍灵敏度'],
-    'setting_page.beat_detection_sensitivity_description': [
-        'Multiplier applied to beat energy',
-        '节拍能量倍率',
-    ],
-    'setting_page.beat_detection_smoothing': ['Beat Smoothing', '节拍平滑系数'],
-    'setting_page.beat_detection_smoothing_description': [
-        'Higher values smooth the intensity curve more',
-        '值越高曲线越平滑',
-    ],
-    'setting_page.beat_detection_hop_seconds': ['Beat Analysis Hop', 'Beat 分析步长'],
-    'setting_page.beat_detection_hop_seconds_description': [
-        'Time step between beat analysis frames',
-        '相邻 Beat 分析帧的时间间隔',
-    ],
-    'setting_page.beat_detection_min_interval': [
-        'Minimum Beat Interval',
-        'Beat 最短间隔',
-    ],
-    'setting_page.beat_detection_min_interval_description': [
-        'Shortest time allowed between beat points',
-        'Beat 点之间允许的最短时间',
-    ],
-    'setting_page.beat_detection_point_threshold': [
-        'Beat Point Threshold',
-        'Beat 点阈值',
-    ],
-    'setting_page.beat_detection_point_threshold_description': [
-        'Instant intensity increase required to mark a beat point',
-        '瞬时强度增长达到此值时标记 Beat 点',
-    ],
-    'setting_page.beat_detection_visual_flash': [
-        'Beat Progress Flash',
-        'Beat 进度条闪烁',
-    ],
-    'setting_page.beat_detection_visual_lyrics': ['Beat Lyrics Flash', 'Beat 歌词闪烁'],
-    'setting_page.beat_detection_visual_flash_description': [
-        'Flash the progress bar on detected beat points',
-        '检测到 Beat 点时闪烁进度条',
-    ],
-    'setting_page.beat_detection_visual_lyrics_description': [
-        'Flash the lyrics on detected beat points',
-        '检测到 Beat 点时闪烁歌词',
+        'Install the runtime and model first. Beat This! detects beats in the background for visual effects, diagnostics and crossfades.',
+        '请先安装运行时和模型。Beat This! 会在后台检测节拍，供视觉效果、调试窗口和交叉淡化使用。',
     ],
     'setting_page.ws_lyrics_interval_title': ['Lyrics Send Interval', '歌词发送间隔'],
     'setting_page.ws_lyrics_interval_desc': [
@@ -1413,10 +1523,31 @@ TRANSLATIONS: dict[str, list[str]] = {
         'larger value makes more data points on',
         '更大的值代表更密集的数据点',
     ],
-    'setting_page.beat': ['Beat Reaction', '节拍响应'],
+    'setting_page.beat': ['Beat This! beat detection', 'Beat This! 节拍检测'],
     'setting_page.beat_description': [
-        'Beat intensity estimation and the visual reaction to it.',
-        '节拍强度估算与对应的视觉响应。',
+        'Detect beats and downbeats locally with the Beat This! model.',
+        '使用 Beat This! 模型在本地检测节拍与重拍（downbeat）。',
+    ],
+    'setting_page.beat_effects': ['Beat visual effects', '节拍视觉特效'],
+    'setting_page.beat_effects_description': [
+        'Visual effects driven by the Beat This! visual intensity curve. Each effect has its own switch and parameters.',
+        '由 Beat This! 视觉效果强度曲线驱动的视觉特效。每个特效都有独立开关和参数。',
+    ],
+    'setting_page.beat_effect_bg_flash': [
+        'Background flash white',
+        '背景颜色闪白',
+    ],
+    'setting_page.beat_effect_bg_flash_description': [
+        'Flash the window background white on beats. Louder beats and downbeats flash stronger.',
+        '在拍点上让窗口背景闪白，吵度越高的拍和重拍闪得越亮。',
+    ],
+    'setting_page.beat_effect_bg_flash_intensity': [
+        'Flash intensity',
+        '闪白强度',
+    ],
+    'setting_page.beat_effect_bg_flash_intensity_description': [
+        'Maximum whiteness of the background flash, from 0 to 1.',
+        '背景闪白时的最大白度，范围 0 到 1。',
     ],
     'setting_page.fft_min_frequency_hz': [
         'Visual Range Low (Hz)',
@@ -1433,22 +1564,6 @@ TRANSLATIONS: dict[str, list[str]] = {
     'setting_page.fft_max_frequency_hz_description': [
         'Highest frequency drawn in the spectrum.',
         '频谱图显示的最高频率。',
-    ],
-    'setting_page.beat_detection_low_hz': [
-        'Detection Range Low (Hz)',
-        '检测频段下限（Hz）',
-    ],
-    'setting_page.beat_detection_low_hz_description': [
-        'Lowest frequency counted as a beat.',
-        '参与 Beat 判定的最低频率。',
-    ],
-    'setting_page.beat_detection_high_hz': [
-        'Detection Range High (Hz)',
-        '检测频段上限（Hz）',
-    ],
-    'setting_page.beat_detection_high_hz_description': [
-        'Highest frequency counted as a beat.',
-        '参与 Beat 判定的最高频率。',
     ],
     'setting_page.desktop_lyrics_anchor': ['Lyrics Position', '歌词位置'],
     'setting_page.desktop_lyrics_anchor_easy': ['Where the Lyrics Are', '歌词放在哪里'],

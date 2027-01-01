@@ -226,11 +226,9 @@ def checkStaleSpectrum(player: AudioPlayer, app: QApplication) -> None:
 def checkAnalysisWorker(app: QApplication) -> None:
     player = AudioPlayer(devices=[DevicesInfo('Test', 0)])
     spectra: list[np.ndarray] = []
-    beats: list[float] = []
     player.fftDataReady.connect(
         lambda _frequencies, magnitudes: spectra.append(magnitudes)
     )
-    player.beatDataReady.connect(lambda intensity, _point: beats.append(intensity))
     original_process = SpectrumAnalyzer.process
     failed = False
 
@@ -256,28 +254,13 @@ def checkAnalysisWorker(app: QApplication) -> None:
                     44100,
                     time.perf_counter(),
                     source.mean(axis=1),
-                    source,
                     source.mean(axis=1),
                 ))
             waitUntil(lambda: bool(spectra), app)
             errors.assert_called_once_with('spectrum analysis failed')
             assert player.fft_thread.is_alive()
-        beats.clear()
-        with patch.object(cfg, 'beat_detection_enabled', True):
-            player._resetBeatAnalysis()
-            player.fft_queue.put((
-                player._analysis_generation,
-                3,
-                44100,
-                time.perf_counter(),
-                source.mean(axis=1),
-                source,
-                source.mean(axis=1),
-            ))
-            waitUntil(lambda: bool(beats), app)
-            assert all(intensity == 0.0 for intensity in beats)
         with patch.object(player._logger, 'exception') as errors:
-            for sequence, rate in enumerate((48000, 48000, 96000, 44100), start=4):
+            for sequence, rate in enumerate((48000, 48000, 96000, 44100), start=3):
                 spectra.clear()
                 player.fft_queue.put((
                     player._analysis_generation,
@@ -285,7 +268,6 @@ def checkAnalysisWorker(app: QApplication) -> None:
                     rate,
                     time.perf_counter(),
                     source.mean(axis=1),
-                    source,
                     source.mean(axis=1),
                 ))
                 waitUntil(lambda: bool(spectra), app)

@@ -14,7 +14,6 @@ import numpy as np
 from pydub import AudioSegment
 
 from core.audio_decode import FileAudioSegment
-from core.beat import BeatDetector
 from core.wsola import WsolaStretcher
 
 _logger = logging.getLogger(__name__)
@@ -27,6 +26,8 @@ _LIVE_HF_RATIO = 0.35
 
 _PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
 _CROSSFADE_CACHE_DIR = os.path.join(_PROJECT_ROOT, 'data', 'crossfade_cache')
+
+type BeatGrid = tuple[tuple[float, ...], tuple[float, ...]]
 
 
 class EndingType(str, Enum):
@@ -255,6 +256,7 @@ def _cache_token(
     current_gain: float,
     next_gain: float,
     current_duration: float,
+    beat_grids: tuple[BeatGrid, BeatGrid] | None,
 ) -> str:
     payload = '|'.join((
         'audio-transition-v11-beat',
@@ -271,6 +273,9 @@ def _cache_token(
         f'{current_duration:.6f}',
     )).encode('utf-8')
     token = hashlib.sha256(payload)
+    if beat_grids is not None:
+        token.update(b'bar-match-v2')
+        token.update(json.dumps(beat_grids).encode())
     for segment in (current, following):
         token.update(
             str((
@@ -317,6 +322,7 @@ def getCrossfade(
     current_gain: float = 1.0,
     next_gain: float = 1.0,
     output_rate: int | None = None,
+    beat_grids: tuple[BeatGrid, BeatGrid] | None = None,
 ) -> CrossFadeInfo:
     strength = _clamp(crossfade_strength, 0.0, 1.0)
     bpm_window = max(4, round(bpm_window))
@@ -337,6 +343,8 @@ def getCrossfade(
         next, window_seconds, tail=False, output_rate=sample_rate
     )
     cache_token: str | None = None
+    if not tempo_match:
+        beat_grids = None
     if current_song_id is not None and next_song_id is not None:
         cache_token = _cache_token(
             current_tail,
@@ -352,6 +360,7 @@ def getCrossfade(
             current_gain,
             next_gain,
             current_duration,
+            beat_grids,
         )
         cached = CrossFadeInfo.load_from_cache(cache_token, sample_rate, channels)
         if cached is not None and cached.fade_seconds > 0:
@@ -388,15 +397,25 @@ def getCrossfade(
 
     ending_type = _classify_ending(content, sample_rate)
     current_bpm = next_bpm = beat_phase = next_phase = 0.0
+    outgoing_beats: list[tuple[float, bool]] = []
+    incoming_beats: list[tuple[float, bool]] = []
+    if beat_grids is not None and available >= sample_rate:
+        current_bpm, beat_phase, outgoing_beats = _beatWindow(
+            beat_grids[0], content_duration, bpm_window, tail=True
+        )
+        next_bpm, next_phase, incoming_beats = _beatWindow(
+            beat_grids[1], lead / sample_rate, bpm_window, tail=False
+        )
+    use_grid = bool(outgoing_beats and incoming_beats)
     analysis_frames = max(
-        bpm_window * sample_rate if tempo_match else 0,
+        bpm_window * sample_rate if tempo_match and not use_grid else 0,
         min(available + 2 * sample_rate, 21 * sample_rate) if curve == 'smart' else 0,
     )
     current_bands = next_bands = np.empty((0, 8), dtype=np.float32)
     if analysis_frames and available >= sample_rate:
         current_bands = _bandPower(content[-analysis_frames:], sample_rate, tail=True)
         next_bands = _bandPower(intro[:analysis_frames], sample_rate)
-    if tempo_match and available >= sample_rate:
+    if tempo_match and not use_grid and available >= sample_rate:
         current_bpm, beat_phase = _analyze_rhythm(
             content, sample_rate, bpm_window, tail=True, bands=current_bands
         )
@@ -425,40 +444,105 @@ def getCrossfade(
     )
     target_speed = 1.0
     aligned = False
-    if current_bpm and next_bpm and not rhythm_conflict and frames >= sample_rate:
-        speed = 1.0 if abs(ratio - 1.0) < 0.001 else ratio
+    if rhythm_conflict:
+        outgoing_beats = [point for point in outgoing_beats if point[1]]
+        incoming_beats = [point for point in incoming_beats if point[1]]
+    can_align = not rhythm_conflict or bool(outgoing_beats and incoming_beats)
+    if current_bpm and next_bpm and can_align and frames >= sample_rate:
+        speed = 1.0
+        if not rhythm_conflict and abs(ratio - 1.0) >= (0.003 if use_grid else 0.001):
+            speed = ratio
         period = sample_rate * 60.0 / current_bpm / speed
         next_period = sample_rate * 60.0 / next_bpm
         limit = available / max(1.0, 1.0 + 0.8 * (speed - 1.0))
         best = float('inf')
-        for i in range(1, ceil(limit / next_period)):
-            anchor = (i + next_phase) * next_period
-            beats = min(
-                round((frames - anchor) / period + beat_phase),
-                int(np.floor((limit - anchor) / period + beat_phase)),
-            )
-            adjusted = round(anchor + (beats - beat_phase) * period)
-            if adjusted < 2 * period or not 0.4 * adjusted <= anchor <= 0.65 * adjusted:
-                continue
-            score = abs(frames - adjusted) / period + 4 * abs(
-                anchor / adjusted - center
-            )
-            if score < best:
-                best = score
-                chosen = adjusted, anchor / adjusted
+        chosen = frames, center
+        if use_grid:
+            lower, upper = (0.25, 0.75) if rhythm_conflict else (0.4, 0.65)
+            smooth_bars = rhythm_conflict and curve == 'smart'
+            if smooth_bars:
+                target = min(
+                    available, max(frames, round((2 + 5 * strength) * sample_rate))
+                )
+                tail_rms, block = _block_rms(content[-available:][::-1], sample_rate)
+                head_rms, _ = _block_rms(intro[:available], sample_rate)
+                tail_power = (tail_rms * current_gain) ** 2
+                head_power = (head_rms * next_gain) ** 2
+                tenth = max(1, round(sample_rate / (10 * block)))
+                window = np.ones(4 * tenth, dtype=np.float32) / (4 * tenth)
+            for time_in, down_in in incoming_beats:
+                anchor = time_in * sample_rate
+                for time_out, down_out in outgoing_beats:
+                    adjusted = round(anchor - time_out * sample_rate / speed)
+                    if not 2 * period <= adjusted <= limit:
+                        continue
+                    if not lower * adjusted <= anchor <= upper * adjusted:
+                        continue
+                    if smooth_bars:
+                        count = round(adjusted / block)
+                        a, b = _build_fades(
+                            curve, 'bar_match', count, anchor / adjusted
+                        )
+                        power = (
+                            tail_power[:count][::-1] * a[:, 0] ** 2
+                            + head_power[:count] * b[:, 0] ** 2
+                        )
+                        mid = round(anchor / block)
+                        before = np.mean(power[max(0, mid - tenth) : mid]) + 1e-10
+                        after = np.mean(power[mid : mid + tenth]) + 1e-10
+                        jump = abs(10 * np.log10(after / before))
+                        near = power[max(0, mid - 20 * tenth) : mid + 20 * tenth]
+                        level = np.convolve(near, window, mode='valid')
+                        spread = np.ptp(10 * np.log10(level + 1e-10))
+                        score = (
+                            abs(target - adjusted) / max(period, next_period)
+                            + 6 * abs(anchor / adjusted - 0.5)
+                            + 0.5 * max(0, jump - 4)
+                            + max(0, spread - 6)
+                        )
+                    else:
+                        score = (
+                            abs(frames - adjusted) / period
+                            + 6 * abs(anchor / adjusted - center)
+                            + 2 * (down_in != down_out)
+                            - 3 * (down_in and down_out)
+                        )
+                    if score < best:
+                        best = score
+                        chosen = adjusted, anchor / adjusted
+        else:
+            for i in range(1, ceil(limit / next_period)):
+                anchor = (i + next_phase) * next_period
+                beats = min(
+                    round((frames - anchor) / period + beat_phase),
+                    int(np.floor((limit - anchor) / period + beat_phase)),
+                )
+                adjusted = round(anchor + (beats - beat_phase) * period)
+                if (
+                    adjusted < 2 * period
+                    or not 0.4 * adjusted <= anchor <= 0.65 * adjusted
+                ):
+                    continue
+                score = abs(frames - adjusted) / period + 4 * abs(
+                    anchor / adjusted - center
+                )
+                if score < best:
+                    best = score
+                    chosen = adjusted, anchor / adjusted
         if best < float('inf'):
             frames, center = chosen
             target_speed = speed
             aligned = True
     transition_type = _select_transition_type(ending_type, aligned, rhythm_conflict)
     _logger.debug(
-        'crossfade ending=%s timbre=%.2f bpm=%.2f->%.2f speed=%.3f aligned=%s',
+        'crossfade ending=%s timbre=%.2f bpm=%.2f->%.2f speed=%.3f aligned=%s grid=%s',
         ending_type.value,
         timbre_similarity,
         current_bpm,
         next_bpm,
         target_speed,
         aligned,
+        use_grid,
     )
 
     if curve == 'smart' and not aligned and frames >= sample_rate:
@@ -496,7 +580,11 @@ def getCrossfade(
             frames * center,
             (frames - 1) * (1 - center) * 2,
         )
-        end = frames * center if aligned else frames * center + beat / 2
+        if transition_type == 'bar_match':
+            beat = min(3 * beat, 2 * frames * min(center, 1 - center))
+        end = frames * center
+        if not aligned or transition_type == 'bar_match':
+            end += beat / 2
         swap = np.clip(
             (np.arange(frames, dtype=np.float32) - end) / beat + 1.0,
             0.0,
@@ -508,7 +596,15 @@ def getCrossfade(
         )
         mixed += sosfiltfilt(bass_filter, incoming, axis=0) * (np.sin(angle) - fade_in)
     if agc:
-        _apply_agc(mixed, outgoing, incoming, fade_out, fade_in, sample_rate)
+        _apply_agc(
+            mixed,
+            outgoing,
+            incoming,
+            fade_out,
+            fade_in,
+            sample_rate,
+            bar_match=transition_type == 'bar_match' and curve == 'smart',
+        )
     if lead:
         mixed = np.concatenate((
             content[window_start - lead : window_start] * current_gain,
@@ -717,7 +813,7 @@ def _select_transition_type(
     rhythm_conflict: bool,
 ) -> str:
     if rhythm_conflict:
-        return 'smart_crossfade'
+        return 'bar_match' if aligned else 'smart_crossfade'
     if aligned and ending_type in (EndingType.ABRUPT, EndingType.LIVE):
         return 'beat_cut'
     if aligned:
@@ -734,6 +830,8 @@ def _build_fades(
     progress: np.ndarray = np.linspace(0.0, 1.0, frames, dtype=np.float32).reshape(
         -1, 1
     )
+    if curve == 'smart' or transition_type == 'bar_match':
+        progress = progress / (progress + (1.0 - progress) * (center / (1.0 - center)))
     if curve == 'linear':
         return 1.0 - progress, progress
     if curve == 'sigmoid':
@@ -741,7 +839,6 @@ def _build_fades(
         fade_in = (values - values[0]) / (values[-1] - values[0])
         return 1.0 - fade_in, fade_in
     if curve == 'smart':
-        progress = progress / (progress + (1.0 - progress) * (center / (1.0 - center)))
         if transition_type == 'beat_cut':
             progress = np.clip(2.0 * progress - 0.5, 0.0, 1.0)
         progress = progress * progress * (3.0 - 2.0 * progress)
@@ -756,6 +853,8 @@ def _apply_agc(
     fade_out: np.ndarray,
     fade_in: np.ndarray,
     sample_rate: int,
+    *,
+    bar_match: bool = False,
 ) -> None:
     from scipy.ndimage import gaussian_filter1d
 
@@ -776,6 +875,9 @@ def _apply_agc(
     shortfall = np.maximum(typical * 0.8 - reference, 0.0)
     reference += np.minimum(shortfall, reference) * overlap
     measured = gaussian_filter1d(actual**2, 6, mode='nearest')
+    if bar_match:
+        fast = gaussian_filter1d(actual**2, 2, mode='nearest')
+        measured += overlap * (fast - measured)
     ratio = (reference + 1e-8) / (measured + 1e-8)
     correction = np.sqrt(np.clip(ratio, 0.5, 2.0)) - 1.0
     gain = np.interp(np.arange(len(mixed)), centers, correction).astype(np.float32)
@@ -810,6 +912,25 @@ def _limit_samples(samples: np.ndarray, sample_rate: int) -> np.ndarray:
     gain = np.minimum(gain, 1.0 / np.maximum(peaks, 1.0))
     samples *= gain[:, None]
     return samples
+
+
+def _beatWindow(
+    grid: BeatGrid, origin: float, seconds: int, *, tail: bool
+) -> tuple[float, float, list[tuple[float, bool]]]:
+    beats, downbeats = grid
+    strong = set(downbeats)
+    begin, end = (origin - seconds, origin) if tail else (origin, origin + seconds)
+    points = [(t - origin, t in strong) for t in beats if begin <= t <= end]
+    if len(points) < 4 or abs(points[-1 if tail else 0][0]) > 2:
+        return 0.0, 0.0, []
+    gaps = np.diff([t for t, _ in points])
+    median = float(np.median(gaps))
+    regular = gaps[np.abs(gaps - median) <= 0.1 * median]
+    if len(regular) < 0.7 * len(gaps) or not 0.28 <= median <= 1.2:
+        return 0.0, 0.0, []
+    period = float(np.mean(regular))
+    phase = (points[-1 if tail else 0][0] / period) % 1.0
+    return 60.0 / period, phase, points
 
 
 def _analyze_rhythm(
@@ -869,44 +990,7 @@ def _analyze_rhythm(
             period, phase = np.polyfit(ticks, hits, 1, w=weights[mask])
             if 60 / 210 <= period <= 60 / 50:
                 return float(60 / period), float((phase / period) % 1)
-    grid: tuple[float, float] | None = None
-    grid_time = 0.0
-    strong_period = 0.0
-    try:
-        detector = BeatDetector()
-        chunk_frames = max(1, sample_rate // 2)
-        for start in range(0, analysis_frames, chunk_frames):
-            stop = min(start + chunk_frames, analysis_frames)
-            detector.process(window[start:stop], sample_rate)
-            if grid is not None and stop / sample_rate - grid_time > 2.0:
-                grid = None
-                strong_period = 0.0
-            period, next_beat, confidence = detector.getRhythm()
-            if not all(np.isfinite(value) for value in (period, next_beat, confidence)):
-                continue
-            if period > 0.0 and confidence >= 0.45:
-                strong_period = period
-            if (
-                strong_period > 0.0
-                and confidence >= 0.3
-                and abs(period - strong_period) / strong_period <= 0.1
-            ):
-                grid = period, next_beat
-                grid_time = stop / sample_rate
-                if not tail and grid_time >= 6.0 and confidence >= 0.55:
-                    break
-    except Exception:
-        _logger.exception('Rhythm detection failed')
-        return 0.0, 0.0
-    duration = analysis_frames / sample_rate
-    if grid is None or (tail and duration - grid_time > 2.0):
-        return 0.0, 0.0
-    period, next_beat = grid
-    bpm = 60.0 / period
-    if not 50.0 <= bpm <= 210.0:
-        return 0.0, 0.0
-    phase = ((next_beat - (duration if tail else 0.0)) / period) % 1.0
-    return bpm, phase
+    return 0.0, 0.0
 
 
 def _apply_speed_transition(

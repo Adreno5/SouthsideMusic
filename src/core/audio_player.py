@@ -41,8 +41,8 @@ from core.audio_processing import (
     AudioProcessingSettings,
     AudioProcessor,
     applyEqualizer,
+    buildEqualizerKernel,
 )
-from core.compute_worker import callCompute
 from core.config import cfg
 from core.crossfade import _apply_agc, _build_fades, _limit_samples, _silence_span
 from core.pcm_buffer import PcmBuffer, PcmFile
@@ -260,25 +260,16 @@ class AudioPlayer(QObject):
 
     def setEqualizer(self) -> None:
         sample_rate = self.sample_rate
-        bands = [[float(frequency), float(gain)] for frequency, gain in cfg.eq_bands]
+        bands = list(cfg.eq_bands)
         self._eq_generation += 1
         generation = self._eq_generation
 
         def _compute() -> None:
-            kernel: np.ndarray | None = None
             try:
-                result = callCompute(
-                    'build_equalizer_kernel',
-                    {'bands': bands, 'sample_rate': sample_rate},
-                    timeout=60.0,
-                )
-                if isinstance(result, dict) and result.get('kernel') is not None:
-                    kernel = np.frombuffer(
-                        result['kernel'],
-                        dtype=np.dtype(str(result.get('dtype', 'float32'))),
-                    ).copy()
+                kernel = buildEqualizerKernel(bands, sample_rate)
             except Exception as error:
                 _logger.exception(error)
+                return
             try:
                 self._equalizerKernelReady.emit(generation, sample_rate, kernel)
             except RuntimeError:

@@ -94,7 +94,7 @@ def checkSpectrum() -> None:
             np.testing.assert_array_equal(magnitudes, 0.0)
 
 
-def checkCallback(player: AudioPlayer) -> None:
+def checkCallback(player: AudioPlayer, app: QApplication) -> None:
     player.stop_fft_thread()
     source = np.full((44100 * 10, 2), 0.4, np.float32)
     player.loadPrepared(PreparedAudioBuffer(source, 44100, 2))
@@ -142,6 +142,29 @@ def checkCallback(player: AudioPlayer) -> None:
     previous.active = False
     player._emitPlaybackTelemetry()
     assert previous.closed
+
+    source = np.zeros((48000, 2), np.float32)
+    source[0] = 0.1
+    player.loadPrepared(PreparedAudioBuffer(source, 48000, 2))
+    player.volume_gain = player.loudness_gain = 1.0
+    cfg.eq_bands = [(20, 0), (200, 12), (2000, -15), (20000, 0)]
+    player.setEqualizer()
+    waitUntil(lambda: player._eq_kernel is not None, app)
+    out = np.empty((24000, 2), np.float32)
+    player._audio_queue.put((source[:24000], 24000, None))
+    player._audio_callback(out, len(out), time_info, status)
+    response = np.fft.rfft(out, axis=0)[[100, 1000]]
+    np.testing.assert_allclose(
+        20 * np.log10(np.abs(response) / 0.1),
+        [[12, 12], [-15, -15]],
+        atol=0.15,
+    )
+    cfg.eq_bands = [(20, 0), (20000, 0)]
+    player.setEqualizer()
+    waitUntil(lambda: player._eq_kernel is None, app)
+    player._audio_queue.put((source[:2048], 2048, None))
+    player._audio_callback(out[:2048], 2048, time_info, status)
+    np.testing.assert_array_equal(out[:2048], source[:2048])
 
 
 def checkProducerIsolation(player: AudioPlayer, app: QApplication) -> None:
@@ -303,10 +326,11 @@ def main() -> None:
         patch.object(cfg, 'play_speed', 1.0),
         patch.object(cfg, 'play_pitch', 0.0),
         patch.object(cfg, 'beat_detection_enabled', False),
+        patch.object(cfg, 'eq_bands', [(20, 0), (20000, 0)]),
     ):
         player = AudioPlayer(devices=[DevicesInfo('Test', 0)])
         try:
-            checkCallback(player)
+            checkCallback(player, app)
             checkProducerIsolation(player, app)
             checkStaleSpectrum(player, app)
         finally:

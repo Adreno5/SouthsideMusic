@@ -5,6 +5,7 @@ description = "Advanced music player"
 readme = "README.md"
 requires-python = ">=3.13,<3.15"
 dependencies = [
+    "av==19.1.0",
     "colorama>=0.4.6",
     "darkdetect>=0.8.0",
     "hpyt>=1.4.0",

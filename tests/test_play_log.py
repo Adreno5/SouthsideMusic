@@ -75,6 +75,7 @@ class PlayLogTest(unittest.TestCase):
         manager._last_storable = previous
         manager._play_storable_time = time.time() - 60
         manager._show_original_lyrics = Mock()
+        manager._loadPlaybackImageAsync = Mock()
         manager._compute_gain_async = Mock()
         manager._download_update_lyrics = Mock()
         backend = Mock()
@@ -91,7 +92,7 @@ class PlayLogTest(unittest.TestCase):
             patch('core.playing_manager.event_bus.emit'),
             self.assertLogs('core.playing_manager', level='ERROR') as logs,
         ):
-            manager._finishPlaybackLoad(self.song, 1, {}, False, False, None)
+            manager._finishPlaybackLoad(self.song, 1, False, False)
             self.assertEqual(len(tasks), 1)
             self.assertIs(manager._last_storable, self.song)
             self.assertGreater(manager._play_storable_time, time.time() - 1)

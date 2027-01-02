@@ -5,7 +5,7 @@ from functools import lru_cache
 from queue import SimpleQueue
 
 from PySide6.QtCore import QBuffer, QIODevice, QSize
-from PySide6.QtGui import QImage, QPixmap, Qt
+from PySide6.QtGui import QImage, QImageReader, QPixmap, Qt
 import numpy as np
 
 _logger = logging.getLogger(__name__)
@@ -55,14 +55,17 @@ def getAverageColorFromBytes(image_bytes: bytes) -> list[float]:
 
 
 def loadImageFromBytes(image_bytes: bytes, target: QSize | None = None) -> QImage:
-    image = QImage.fromData(image_bytes)
-    if image.isNull() or target is None or not target.isValid():
-        return image
-    return image.scaled(
-        target,
-        Qt.AspectRatioMode.KeepAspectRatio,
-        Qt.TransformationMode.SmoothTransformation,
-    )
+    if target is None or not target.isValid():
+        return QImage.fromData(image_bytes)
+    if target.isEmpty():
+        return QImage()
+    buffer = QBuffer()
+    buffer.setData(image_bytes)
+    buffer.open(QIODevice.OpenModeFlag.ReadOnly)
+    reader = QImageReader(buffer)
+    size = reader.size().scaled(target, Qt.AspectRatioMode.KeepAspectRatio)
+    reader.setScaledSize(size.expandedTo(QSize(1, 1)))
+    return reader.read()
 
 
 def loadImageFromPath(path: str, target: QSize | None = None) -> QImage:

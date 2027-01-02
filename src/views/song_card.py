@@ -5,7 +5,7 @@ import logging
 import os
 import threading
 import weakref
-from typing import Callable, TYPE_CHECKING, Literal
+from typing import Callable, TYPE_CHECKING, Literal, override
 
 from shiboken6 import isValid
 
@@ -14,12 +14,20 @@ if TYPE_CHECKING:
     from views.playlist_page import PlaylistPage
     from views.playing_page import PlayingPage
 
-from PySide6.QtCore import Signal
+from PySide6.QtCore import QSignalBlocker, Signal
 from PySide6.QtGui import Qt
 from PySide6.QtWidgets import QSizePolicy, QSpacerItem
 from core.i18n import bindText, tr
 from services.events import Events, event_bus
-from PySide6.QtGui import QImage, QMouseEvent, QPixmap, QPixmapCache
+from PySide6.QtGui import (
+    QContextMenuEvent,
+    QHideEvent,
+    QImage,
+    QMouseEvent,
+    QPixmap,
+    QPixmapCache,
+    QShowEvent,
+)
 from PySide6.QtWidgets import (
     QFileDialog,
     QHBoxLayout,
@@ -63,9 +71,9 @@ import requests
 from core.favorites import favorites_manager
 from core.backend import getBackend
 from core.app_context import AppContext
+from core.qt_utils import PlaybackPressFilter
 from core import theme
 from views.list_widget import SListWidget
-from views.image_label import SImageLabel
 from views.folder_card import CloudFolderCard, LocalFolderCard
 from views.scroll_label import ScrollingLabel, ScrollingSubtitleLabel
 from views.song_export import exportSong
@@ -224,11 +232,11 @@ class SearchSongCard(QWidget):
         global_layout = QVBoxLayout()
         top_layout = QHBoxLayout()
 
-        self.img_label = SImageLabel()
+        self.img_label = QLabel()
         self.img_label.setFixedSize(100, 100)
         top_layout.addWidget(self.img_label)
         self.img_label.hide()
-        self.ring = IndeterminateProgressRing()
+        self.ring = IndeterminateProgressRing(start=False)
         self.ring.setFixedSize(100, 100)
         top_layout.addWidget(self.ring)
         artists_text = '、'.join(a.name for a in info.artists)
@@ -256,7 +264,8 @@ class SearchSongCard(QWidget):
         self.playbtn = PrimaryToolButton(FluentIcon.SEND)
         self.playbtn.setEnabled(True)
         bottom_layout.addWidget(self.playbtn)
-        self.playbtn.clicked.connect(self.play)
+        self.playbtn.installEventFilter(PlaybackPressFilter(self.playbtn))
+        self.playbtn.pressed.connect(self.play)
 
         self.favbtn = TransparentToolButton()
         bindIcon(self.favbtn, 'fav')
@@ -279,12 +288,24 @@ class SearchSongCard(QWidget):
         self._released = False
         self.imageLoaded.connect(self.onImageLoaded)
 
+    @override
+    def showEvent(self, event: QShowEvent) -> None:
+        super().showEvent(event)
+        if not self._released and not self.ring.isHidden():
+            self.ring.start()
+
+    @override
+    def hideEvent(self, event: QHideEvent) -> None:
+        self.ring.stop()
+        super().hideEvent(event)
+
     def releaseResources(self) -> None:
         if self._released:
             return
         self._released = True
         self.load = False
         try:
+            self.ring.stop()
             self.img_label.clear()
         except RuntimeError:
             pass
@@ -423,6 +444,7 @@ class SearchSongCard(QWidget):
                 logging.getLogger(__name__).warning(
                     'failed to load search cover for %s: %s', info_id, error
                 )
+                ctx.addScheduledTask(_applyImage, album_cover, QImage())
                 return
             ctx.addScheduledTask(_applyImage, img_url, image)
 
@@ -439,6 +461,7 @@ class SearchSongCard(QWidget):
         if self._released:
             return
         self.detail.image_url = image_url
+        self.ring.stop()
         self.ring.hide()
         self.img_label.show()
         if not image.isNull():
@@ -463,7 +486,6 @@ class _SongCardItem(QWidget):
     ) -> None:
         super().__init__(parent)
         self._logger = logging.getLogger(__name__)
-        self.storable = storable
         self._dp: PlayingPage = dp  # type: ignore
         self._mwindow: MainWindow = mwindow  # type: ignore
         self._plp: PlaylistPage = plp  # type: ignore
@@ -511,14 +533,10 @@ class _SongCardItem(QWidget):
         text_layout.addSpacerItem(
             QSpacerItem(0, 0, QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
         )
-        title_label = ScrollingSubtitleLabel(storable.name)
-        title_label.setToolTip(storable.name)
-        text_layout.addWidget(title_label)
-        artists_label = ScrollingLabel(
-            '、'.join(obj.name for obj in storable.artists if obj.name)
-        )
-        artists_label.setToolTip(artists_label.text())
-        text_layout.addWidget(artists_label)
+        self.title_label = ScrollingSubtitleLabel()
+        text_layout.addWidget(self.title_label)
+        self.artists_label = ScrollingLabel()
+        text_layout.addWidget(self.artists_label)
         text_layout.addSpacerItem(
             QSpacerItem(0, 0, QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
         )
@@ -528,19 +546,38 @@ class _SongCardItem(QWidget):
             QSpacerItem(0, 0, QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored)
         )
 
-        self.count_label = SubtitleLabel(str(storable.count))
+        self.count_label = SubtitleLabel()
         suffix_label = QLabel()
         bindText(suffix_label, 'song_card.played_times')
 
         layout.addWidget(self.count_label)
         layout.addWidget(suffix_label)
 
+        self.setSong(storable)
         if not lazy:
             self.loadDetailAndImage()
 
         self._subscribeStorableCount()
         if self._sortable:
             event_bus.subscribe(Events.POST_THEME_CHANGED, self._refreshMoveIcons)
+
+    def setSong(self, storable: SongStorable, selected: bool = False) -> None:
+        self._load_image_seq += 1
+        self.load = False
+        self.select_box.setDown(False)
+        if self._sortable:
+            self.move_up_btn.setDown(False)
+            self.move_down_btn.setDown(False)
+        self.storable = storable
+        self.img_label.clear()
+        self.title_label.setText(storable.name)
+        self.title_label.setToolTip(storable.name)
+        artists = '、'.join(obj.name for obj in storable.artists if obj.name)
+        self.artists_label.setText(artists)
+        self.artists_label.setToolTip(artists)
+        self.count_label.setText(str(storable.count))
+        with QSignalBlocker(self.select_box):
+            self.setSelected(selected)
 
     def _refreshMoveIcons(self) -> None:
         icon_theme: Literal['dark', 'light'] = 'dark' if theme.isDark() else 'light'
@@ -627,10 +664,9 @@ class _SongCardItem(QWidget):
     def _onSelectionChanged(self, state: int) -> None:
         self.selectionChanged.emit(self.storable, self.select_box.isChecked())
 
-    def _auto_download_missing_image(self) -> None:
-        if self._released or not self.load:
+    def _auto_download_missing_image(self, storable: SongStorable) -> None:
+        if self._released or not self.load or self.storable is not storable:
             return
-        storable = self.storable
         if storable.imageCached():
             return
 
@@ -690,7 +726,7 @@ class _SongCardItem(QWidget):
             try:
                 image_bytes = storable.getImageBytes()
             except FileNotFoundError:
-                card._auto_download_missing_image()
+                card._auto_download_missing_image(storable)
                 return
             except PermissionError:
                 return
@@ -723,8 +759,8 @@ class _SongCardItem(QWidget):
                 self.clicked.emit(self.storable)
         return super().mousePressEvent(event)
 
-    def _addTo(self):
-        song_id = str(self.storable.id)
+    def _addTo(self, song: SongStorable) -> None:
+        song_id = str(song.id)
         logged = getBackend().loggedIn()
         all_local_have = bool(favorites_manager.folders) and all(
             any(s.id == song_id for s in f.songs) for f in favorites_manager.folders
@@ -749,7 +785,7 @@ class _SongCardItem(QWidget):
         folder_type, folder_name, cloud_id = selection
 
         if folder_type == 'local':
-            favorites_manager.addSong(folder_name, self.storable)
+            favorites_manager.addSong(folder_name, song)
         elif folder_type == 'cloud':
             result: dict[str, bool] = {}
 
@@ -767,19 +803,19 @@ class _SongCardItem(QWidget):
                         duration=5000,
                     )
                     return
-                self._showAdded(folder_name)
+                self._showAdded(folder_name, song)
 
             asyncTask(_addCloud, (), self._mwindow, _finishCloud)
             return
 
-        self._showAdded(folder_name)
+        self._showAdded(folder_name, song)
 
-    def _showAdded(self, folder_name: str) -> None:
+    def _showAdded(self, folder_name: str, song: SongStorable) -> None:
         InfoBar.info(
             tr('song_card.added'),
             tr(
                 'song_card.song_song_name_has_been_added_to_folder_name',
-                song_name=self.storable.name,
+                song_name=song.name,
                 folder_name=folder_name,
             ),
             parent=self._mwindow,
@@ -787,10 +823,10 @@ class _SongCardItem(QWidget):
         )
         event_bus.emit(Events.MWINDOW_REFRESH_FOLDERS)
 
-    def _exportSongAsync(self) -> None:
-        if not self._dp.playing_manager.ensureAssets(self.storable):
+    def _exportSongAsync(self, song: SongStorable) -> None:
+        if not self._dp.playing_manager.ensureAssets(song):
             return
-        cache_path = os.path.join(MUSIC_DATA_DIR, self.storable.content_cache_hash)
+        cache_path = os.path.join(MUSIC_DATA_DIR, song.content_cache_hash)
         result: dict[str, object] = {}
 
         def _read() -> None:
@@ -818,11 +854,11 @@ class _SongCardItem(QWidget):
             export_path, _format = QFileDialog.getSaveFileName(
                 self._mwindow,
                 tr('song_card.export_song'),
-                _export_default_path(self.storable, str(result.get('format', ''))),
+                _export_default_path(song, str(result.get('format', ''))),
                 tr('song_card.song_files_mp3_m4a_flac_wav_ogg_opus'),
             )
             if export_path:
-                exportSong(self.storable, cache_path, export_path, self._mwindow)
+                exportSong(song, cache_path, export_path, self._mwindow)
 
         asyncTask(_read, (), self._mwindow, _choose)
 
@@ -831,8 +867,11 @@ class PlaylistSongCard(_SongCardItem):
     def moveRequested(self, delta: int):
         self._plp.movePlaylistSong(self.storable, delta)
 
-    def contextMenuEvent(self, event):
+    @override
+    def contextMenuEvent(self, event: QContextMenuEvent) -> None:
+        song = self.storable
         menu = RoundMenu(parent=self)
+        menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
 
         export = Action(tr('song_card.export'), menu)
         export.setIcon(getQIcon('export'))
@@ -840,29 +879,26 @@ class PlaylistSongCard(_SongCardItem):
         rm.setIcon(getQIcon('remove'))
         addto = Action(tr('song_card.add_to'), menu)
         addto.setIcon(getQIcon('add'))
-        addto.triggered.connect(lambda: self._addTo())
+        addto.triggered.connect(lambda: self._addTo(song))
 
-        export.triggered.connect(lambda: self._exportSong())
-        rm.triggered.connect(lambda: self._removeSong())
+        export.triggered.connect(lambda: self._exportSongAsync(song))
+        rm.triggered.connect(lambda: self._removeSong(song))
 
         menu.addActions([export, rm, addto])
 
         menu.exec(event.globalPos(), aniType=MenuAnimationType.DROP_DOWN)
 
-    def _exportSong(self):
-        self._exportSongAsync()
-
-    def _removeSong(self):
+    def _removeSong(self, song: SongStorable) -> None:
         playlist = self._dp.playing_manager.playlist
         for i, storable in enumerate(playlist):
-            if storable.id == self.storable.id:
+            if storable.id == song.id:
                 playlist.remove(playlist[i])
                 break
 
         event_bus.emit(Events.PLAYLIST_CHANGED)
 
         if self._dp.cur:
-            if self.storable.id == self._dp.cur.storable.id:
+            if song.id == self._dp.cur.storable.id:
                 event_bus.emit(Events.PLAY_SONG_AT_INDEX, self._dp.current_index)
 
 
@@ -889,71 +925,48 @@ class FavoriteSongCard(_SongCardItem):
         if self._move_callback:
             self._move_callback(self.storable, delta)
 
-    def contextMenuEvent(self, event):
+    @override
+    def contextMenuEvent(self, event: QContextMenuEvent) -> None:
+        song = self.storable
         menu = RoundMenu(parent=self)
+        menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
 
         export = Action(tr('song_card.export'), menu)
         export.setIcon(getQIcon('export'))
-        export.triggered.connect(lambda: self._exportSong())
+        export.triggered.connect(lambda: self._exportSongAsync(song))
 
         remove = Action(tr('song_card.remove'), menu)
         remove.setIcon(getQIcon('remove'))
-        remove.triggered.connect(self._removeSong)
+        if self._remove_callback:
+            remove.triggered.connect(lambda: self._remove_callback(song))
 
         addto = Action(tr('song_card.add_to'), menu)
         addto.setIcon(getQIcon('add'))
-        addto.triggered.connect(lambda: self._addTo())
+        addto.triggered.connect(lambda: self._addTo(song))
 
         menu.addActions([export, addto, remove])
 
         menu.exec(event.globalPos(), aniType=MenuAnimationType.DROP_DOWN)
 
-    def _removeSong(self):
-        if self._remove_callback:
-            self._remove_callback()
 
-    def _exportSong(self):
-        self._exportSongAsync()
-
-
-class CloudFavoriteSongCard(_SongCardItem):
+class CloudFavoriteSongCard(FavoriteSongCard):
     def __init__(
         self,
-        storable,
-        dp,
-        mwindow,
-        plp,
-        remove_callback=None,
-        parent=None,
-        lazy=False,
-    ):
+        storable: SongStorable,
+        dp: PlayingPage | None,
+        mwindow: MainWindow | None,
+        plp: PlaylistPage | None,
+        remove_callback: Callable[[SongStorable], None] | None = None,
+        parent: QWidget | None = None,
+        lazy: bool = False,
+    ) -> None:
         super().__init__(
-            storable, dp, mwindow, plp, parent=parent, lazy=lazy, sortable=False
+            storable,
+            dp,
+            mwindow,
+            plp,
+            remove_callback,
+            parent=parent,
+            lazy=lazy,
+            sortable=False,
         )
-        self._remove_callback = remove_callback
-
-    def contextMenuEvent(self, event):
-        menu = RoundMenu(parent=self)
-
-        export = Action(tr('song_card.export'), menu)
-        export.setIcon(getQIcon('export'))
-        export.triggered.connect(lambda: self._exportSong())
-
-        remove = Action(tr('song_card.remove'), menu)
-        remove.setIcon(getQIcon('remove'))
-        remove.triggered.connect(self._removeSong)
-
-        addto = Action(tr('song_card.add_to'), menu)
-        addto.setIcon(getQIcon('add'))
-        addto.triggered.connect(lambda: self._addTo())
-
-        menu.addActions([export, addto, remove])
-
-        menu.exec(event.globalPos(), aniType=MenuAnimationType.DROP_DOWN)
-
-    def _removeSong(self):
-        if self._remove_callback:
-            self._remove_callback()
-
-    def _exportSong(self):
-        self._exportSongAsync()

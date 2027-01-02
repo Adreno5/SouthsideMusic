@@ -987,7 +987,6 @@ class PlayingPage(QWidget):
         self.lyric_editor_button.setVisible(True)
 
         self._updateTranslationButton()
-        self.viewer.prewarmFontMetrics()
 
         self.img_label.clear()
         self.img_label.hide()
@@ -1006,6 +1005,8 @@ class PlayingPage(QWidget):
     ) -> None:
         if self.cur is None or self.cur.storable.id != song.id:
             return
+        self.ring.hide()
+        self.artists_label.setText(_artists_text(song))
         if image is None:
             image = QImage.fromData(image_bytes)
         if image.isNull():
@@ -1014,7 +1015,6 @@ class PlayingPage(QWidget):
         self._cover_image = image
         self._cover_png_bytes = image_png
         self.img_label.setPixmap(QPixmap.fromImage(image))
-        self.ring.hide()
         self.img_label.show()
         self.sendSongCoverAndInfo()
 
@@ -1023,8 +1023,7 @@ class PlayingPage(QWidget):
         self._mwindow_obj.song_theme = QColor(
             int(avg_color[0]), int(avg_color[1]), int(avg_color[2])
         )
-        self._mwindow_obj.update()
-        event_bus.emit(Events.POST_THEME_CHANGED)
+        event_bus.emit(Events.BACKGROUND_RATIO_CHANGED)
 
     def _onPostPlayStorable(self, song: SongStorable) -> None:
         if self.cur is not None and self.cur.storable.id != song.id:

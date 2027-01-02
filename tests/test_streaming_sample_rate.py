@@ -22,7 +22,10 @@ import sounddevice as sd
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 
 from core.config import cfg
-from core.models import TrackAudioInfo  # noqa: E402
+from core.audio.decoder import PreparedAudioBuffer, decodeTrack
+from core.audio_player import PreparedAudioBuffer as PlaybackBuffer
+from core.pcm_buffer import PcmBuffer
+from core.models import TrackAudioInfo, commitCacheFile
 from core.netease_backend import NeteaseCloudMusicBackend  # noqa: E402
 from core.playing_manager import AudioSegment_, PlayingManager  # noqa: E402
 
@@ -45,6 +48,9 @@ def checkStreaming(
     metadata_rate: int | None = None,
     duration: float = 0.2,
     failure: str = '',
+    progressive: bool = False,
+    encoded_response: bool = False,
+    writable: bool = True,
 ) -> None:
     with tempfile.TemporaryDirectory() as directory:
         source = Path(directory) / 'source.flac'
@@ -69,56 +75,77 @@ def checkStreaming(
         response = requests.Response()
         response.status_code = 200
         response.headers['content-length'] = str(len(encoded))
+        if encoded_response:
+            response.headers['content-encoding'] = 'gzip'
+            response.headers['content-length'] = str(len(encoded) // 2)
         response.raw = io.BytesIO(b'' if failure == 'empty' else encoded)
         tasks: Queue[tuple[Callable[..., Any], tuple[Any, ...]]] = Queue()
-        chunks: list[np.ndarray] = []
+        buffers: list[PcmBuffer] = []
         song = SimpleNamespace(
-            id=1, content_cache_hash='', applyCacheHashes=Mock(), ensureDetails=Mock()
+            id=1,
+            content_cache_hash='',
+            applyCacheHashes=Mock(),
+            ensureDetails=Mock(),
+            target_lufs=cfg.target_lufs,
+            loudness_gain=0.75,
         )
         gui = threading.get_ident()
         decoder_threads: list[int] = []
-        decoders: list[subprocess.Popen[bytes]] = []
-        concat_threads: list[int] = []
-        popen = subprocess.Popen
-        concatenate = np.concatenate
+        readers = []
 
-        def startDecoder(*args: Any, **kwargs: Any) -> subprocess.Popen[bytes]:
-            if 'pipe:0' in args[0]:
-                decoder_threads.append(threading.get_ident())
-                if failure == 'startup':
-                    raise OSError('test decoder startup failure')
-                process = popen(*args, **kwargs)
-                decoders.append(process)
-                return process
-            return popen(*args, **kwargs)
-
-        def concat(*args: Any, **kwargs: Any) -> np.ndarray:
-            concat_threads.append(threading.get_ident())
-            return concatenate(*args, **kwargs)
+        def startDecoder(*args: Any, **kwargs: Any) -> PreparedAudioBuffer:
+            decoder_threads.append(threading.get_ident())
+            readers.append(args[0])
+            if failure == 'startup':
+                raise OSError('test decoder startup failure')
+            return decodeTrack(*args, **kwargs)
 
         player = SimpleNamespace(
             _device_id=0,
+            mix_rate=None,
             sample_rate=0,
             loudness_gain=0.75,
             is_paused=False,
             play=Mock(),
+            unload=Mock(),
             finishGrowingStream=Mock(),
         )
+        if progressive:
+            playing = threading.Event()
+            player.play.side_effect = playing.set
 
-        def load(path: Path, rate: int, channels: int) -> None:
-            assert threading.get_ident() == gui
-            player.sample_rate = rate
-            assert channels == 2
+            def splitDownload(chunk_size: int) -> Iterator[bytes]:
+                boundary = len(encoded) // 4
+                yield encoded[:boundary]
+                assert playing.wait(2), 'No PCM before the remaining audio arrived'
+                if failure == 'truncated':
+                    return
+                yield encoded[boundary:]
 
-        def append(path: Path, data: bytes, channels: int) -> float:
-            chunks.append(np.frombuffer(data, dtype='<f4').reshape(-1, channels))
-            return length()
+            response.iter_content = splitDownload
+
+        def load(
+            track: PlaybackBuffer,
+            path: Path,
+            gain: float,
+            position: float | None,
+            paused: bool,
+            current: Callable[[], bool],
+        ) -> bool:
+            assert threading.get_ident() != gui
+            assert current() and path.is_file()
+            assert not paused and position is None and gain == 0.75
+            player.sample_rate = track.sample_rate
+            assert track.channels == 2
+            assert isinstance(track.samples, PcmBuffer)
+            buffers.append(track.samples)
+            player.play()
+            return True
 
         def length() -> float:
-            return sum(len(chunk) for chunk in chunks) / player.sample_rate
+            return len(buffers[0]) / player.sample_rate
 
-        player.loadGrowingStream = load
-        player.appendGrowingStreamPcm = append
+        player.startPrepared = load
         player.getLength = length
         next_selection = SimpleNamespace(song=song)
         analysis = Mock(return_value=None)
@@ -127,11 +154,12 @@ def checkStreaming(
             _play_seq=1,
             _preload_download_seq=1,
             _request_br=3200000,
+            _stream_lock=threading.Lock(),
             ctx=SimpleNamespace(config=SimpleNamespace(target_request_br=3200000)),
             current_song=song,
             current_song_audio=None,
             _mwindow_obj=None,
-            _logger=Mock() if failure else logging.getLogger(__name__),
+            _logger=Mock() if failure or not writable else logging.getLogger(__name__),
             next_song_audio=AudioSegment_.silent(duration=200, frame_rate=source_rate),
             next_song_selection=next_selection,
             next_song_gain=0.6,
@@ -143,16 +171,13 @@ def checkStreaming(
             _queuePreloadedSong=Mock(),
             _compute_gain_async=Mock(),
             _schedule=lambda fn, *args: tasks.put((fn, args)),
-            _registerStreamProcess=Mock(),
-            _unregisterStreamProcess=Mock(),
-            _terminateProcess=PlayingManager._terminateProcess,
-            _loadStorableAudio=lambda storable: AudioSegment_.from_file(str(source)),
+            _startTrack=lambda *args: PlayingManager._startTrack(manager, *args),
             _storableDuration=lambda storable, duration: duration,
-            _applyStoredLoudnessGain=Mock(),
             _loadPlaybackImage=Mock(),
             _loadPlaybackImageAsync=Mock(),
             _finishPlaybackLoad=Mock(),
             _queueBeatThis=Mock(),
+            clearPreload=Mock(),
             _emitError=Mock(),
         )
 
@@ -162,10 +187,7 @@ def checkStreaming(
             def cancel() -> None:
                 assert threading.get_ident() == gui
                 manager._play_seq += 1
-                manager._stream_process_lock = threading.Lock()
-                manager._stream_processes = set(decoders)
-                manager._workers_shutdown = False
-                PlayingManager._terminateStreamProcesses(manager)
+                PlayingManager._cancelStream(manager)
                 cancelled.set()
 
             def blockedDownload(chunk_size: int) -> Iterator[bytes]:
@@ -205,9 +227,12 @@ def checkStreaming(
                 ),
             ),
             patch('core.playing_manager.asyncTask', side_effect=runTask),
-            patch('core.playing_manager.subprocess.Popen', side_effect=startDecoder),
-            patch('core.playing_manager.np.concatenate', side_effect=concat),
+            patch('core.playing_manager.decodeTrack', side_effect=startDecoder),
             patch('core.playing_manager.requests.get', return_value=response),
+            patch(
+                'core.playing_manager.commitCacheFile',
+                side_effect=commitCacheFile if writable else PermissionError,
+            ),
             patch('core.playing_manager.scheduleFavoritesSave'),
             patch('core.playing_manager.event_bus.emit'),
             patch(
@@ -221,7 +246,7 @@ def checkStreaming(
                 'core.playing_manager.sd.check_output_settings', side_effect=checkDevice
             ),
         ):
-            PlayingManager._playDownloadingStorable(manager, song, False, 1, False)
+            PlayingManager._playDownloadingStorable(manager, song, 1, False)
             deadline = time.monotonic() + 15
             while (
                 manager.current_song_audio is None
@@ -237,17 +262,22 @@ def checkStreaming(
                         player.finishGrowingStream.assert_not_called()
                     else:
                         manager._emitError.assert_called_once()
-                        player.finishGrowingStream.assert_called_once()
+                        player.finishGrowingStream.assert_not_called()
                     song.applyCacheHashes.assert_not_called()
-                    player.play.assert_not_called()
+                    if failure == 'truncated':
+                        player.play.assert_called_once()
+                        player.unload.assert_called_once()
+                    else:
+                        player.play.assert_not_called()
                     assert not list(Path(directory).glob('*.part'))
-                    assert all(process.poll() is not None for process in decoders)
-                    assert manager._unregisterStreamProcess.call_count == len(decoders)
+                    assert all(reader.closed for reader in readers)
                     print(f'streaming {failure} cleanup passed')
                     return
                 assert not manager._emitError.called
 
-        samples = np.concatenate(chunks)
+        assert len(buffers) == 1
+        assert manager.current_song_audio.prepared_pcm is buffers[0]
+        samples = buffers[0][:]
         assert player.sample_rate == device_rate
         assert abs(len(samples) - round(device_rate * duration)) <= 1
         assert abs(length() - duration) < 1 / device_rate
@@ -257,13 +287,18 @@ def checkStreaming(
         assert analysis.call_args.kwargs['current_duration_seconds'] == length()
         assert analysis.call_args.kwargs['current_gain'] == 0.75
         assert analysis.call_args.kwargs['next_gain'] == 0.6
-        assert len(manager._stream_analysis_tail) == min(len(samples), device_rate * 30)
+        assert analysis.call_args.args[0] is manager.current_song_audio
         cache_hash = hashlib.sha256(encoded).hexdigest()
-        song.applyCacheHashes.assert_called_once_with(audio_hash=cache_hash)
-        assert (Path(directory) / cache_hash).read_bytes() == encoded
+        if writable:
+            song.applyCacheHashes.assert_called_once_with(audio_hash=cache_hash)
+            assert (Path(directory) / cache_hash).read_bytes() == encoded
+        else:
+            song.applyCacheHashes.assert_not_called()
+            player.unload.assert_not_called()
+            assert not (Path(directory) / cache_hash).exists()
         assert not list(Path(directory).glob('*.part'))
         assert decoder_threads and gui not in decoder_threads
-        assert concat_threads and gui not in concat_threads
+        assert all(reader.closed for reader in readers)
         assert player.play.called and player.finishGrowingStream.called
         if source_rate == device_rate and source_rate > 48000:
             spectrum = abs(np.fft.rfft(samples[:, 0]))
@@ -280,8 +315,12 @@ def main() -> None:
     checkStreaming(96000, 48000)
     checkStreaming(192000, 192000, metadata_rate=0)
     checkStreaming(96000, 96000, duration=31.2)
+    checkStreaming(44100, 44100, duration=8.0, progressive=True)
+    checkStreaming(44100, 44100, duration=8.0, progressive=True, failure='truncated')
     for failure in ('startup', 'empty', 'cancel'):
         checkStreaming(44100, 44100, failure=failure)
+    checkStreaming(44100, 44100, encoded_response=True)
+    checkStreaming(44100, 44100, writable=False)
 
 
 if __name__ == '__main__':

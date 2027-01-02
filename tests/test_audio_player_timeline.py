@@ -47,12 +47,14 @@ def waitUntil(predicate: Callable[[], bool], timeout: float = 3.0) -> None:
 
 
 def pump(player: AudioPlayer, count: int) -> None:
-    out = np.empty((2048, 2), np.float32)
+    assert player.stream is not None
+    frames = player.stream.settings['blocksize']
+    out = np.empty((frames, 2), np.float32)
     info = SimpleNamespace(outputBufferDacTime=0.0, currentTime=0.0)
     status = SimpleNamespace(output_underflow=False)
     for _ in range(count):
         waitUntil(lambda: not player._audio_queue.empty())
-        player._audio_callback(out, 2048, info, status)
+        player._audio_callback(out, frames, info, status)
 
 
 def main() -> None:
@@ -84,9 +86,12 @@ def main() -> None:
             )
             player.loadPrepared(PreparedAudioBuffer(source, rate, 2))
             player.play()
-            pump(player, 100)
+            assert player.stream is not None
+            frames = player.stream.settings['blocksize']
+            blocks = round(4.27 * rate / frames)
+            pump(player, blocks)
             current = player.current_index
-            assert current == 100 * 2048
+            assert current == blocks * frames
             assert abs(player.getPosition() - 4.27) < 0.02
 
             boundary = player.queueNext(7.0, transition, following, 0.5)

@@ -19,12 +19,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 from views.folder_card import SearchCloudFolderCard
-from views.list_widget import SListWidget
+from views.list_widget import PagedCardList
 
 from core.downloader import asyncTask
 from core.models import SearchCloudFolderInfo, SearchSongInfo
 from core.backend import getBackend
-from core.qt_utils import clearListWidget
 
 from views.song_card import SearchSongCard
 
@@ -62,7 +61,7 @@ class SearchPage(QWidget):
 
         if lw:
             lw.subtitle('  creating results list')
-        self.lst = SListWidget()
+        self.lst = PagedCardList[SearchSongCard | SearchCloudFolderCard](self)
         self.lst.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.lst.verticalScrollBar().setSingleStep(14)
         self.lst.setResizeMode(QListWidget.ResizeMode.Adjust)
@@ -76,7 +75,7 @@ class SearchPage(QWidget):
             lw.subtitle('  starting scroll monitor')
         event_bus.subscribe(Events.TICK_50MS, self.checkRect)
 
-        self.cards: list[SearchSongCard | SearchCloudFolderCard] = []
+        self.cards = self.lst.cards
         event_bus.subscribe(Events.LANGUAGE_CHANGED, self._refreshSearchTypeBox)
 
     @property
@@ -87,27 +86,9 @@ class SearchPage(QWidget):
         if not self.cards or not self.isVisible():
             return
 
-        start = 0
-        end = self.lst.count()
-        viewport_rect = self.lst.viewport().rect()
-        while start < end:
-            middle = (start + end) // 2
-            item = self.lst.item(middle)
-            if item is None:
-                break
-            if self.lst.visualItemRect(item).bottom() < viewport_rect.top():
-                start = middle + 1
-            else:
-                end = middle
-        for index in range(start, self.lst.count()):
-            item = self.lst.item(index)
-            if item is None or index >= len(self.cards):
-                continue
-            item_rect = self.lst.visualItemRect(item)
-            if item_rect.top() > viewport_rect.bottom():
-                break
+        for index in self.lst.visible_rows:
             card = self.cards[index]
-            if viewport_rect.intersects(item_rect) and not card.load:
+            if not card.load:
                 card.loadDetailAndImage()
 
         bar = self.lst.verticalScrollBar()
@@ -159,8 +140,7 @@ class SearchPage(QWidget):
         if offset == 0:
             self.lst.scrollToTop()
             self.curr_offset = 0
-            clearListWidget(self.lst)
-            self.cards.clear()
+            self.lst.clear()
             self.img_card_map.clear()
 
         def _do() -> None:
@@ -191,6 +171,7 @@ class SearchPage(QWidget):
             self.can_load_more = bool(results)
             self.curr_offset = offset + len(results)
             self.searching = False
+            self.lst.doItemsLayout()
             self.checkRect()
 
         asyncTask(_do, (), self._mwindow)
@@ -206,16 +187,11 @@ class SearchPage(QWidget):
     def _addPlaylistResult(self, playlist: SearchCloudFolderInfo) -> None:
         item = QListWidgetItem()
         item.setSizeHint(QSize(0, 150))
-        self.lst.addItem(item)
         content_widget = SearchCloudFolderCard(playlist, self.lst.width(), self.ctx)
-        self.lst.setItemWidget(item, content_widget)
-        self.cards.append(content_widget)
+        self.lst.addCard(item, content_widget)
 
     def _addSongResult(self, song: SearchSongInfo) -> None:
         item = QListWidgetItem()
         content_widget = SearchSongCard(song, lambda c: self._mwindow.play(c), self.ctx)
         item.setSizeHint(QSize(0, content_widget.sizeHint().height()))
-        self.lst.addItem(item)
-        self.lst.setItemWidget(item, content_widget)
-        self.cards.append(content_widget)
-        content_widget.load = False
+        self.lst.addCard(item, content_widget)

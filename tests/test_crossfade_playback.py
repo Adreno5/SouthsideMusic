@@ -152,7 +152,8 @@ def checkQualitySync(max_br: int, stale: bool = False) -> None:
             if not stale:
                 manager.setRequestBr(128000)
                 assert not manager.crossfading
-                assert stream.closed
+                assert player.stream is stream and not stream.active
+                assert not player._sampleCount()
                 manager._playDownloadingStorable.assert_called_once()
         finally:
             manager._crossfade_debounce_timer.stop()

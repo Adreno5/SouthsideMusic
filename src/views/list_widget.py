@@ -20,6 +20,7 @@ from PySide6.QtGui import (
     QPalette,
     QPen,
     QResizeEvent,
+    QShowEvent,
     Qt,
     QWheelEvent,
 )
@@ -37,6 +38,7 @@ from qfluentwidgets.components.widgets.list_view import ListItemDelegate
 from core import config, theme
 from core.icons import CachedFluentIcon
 from core.models import AnimatingObject
+from core.qt_utils import releaseWidget
 from core.smooth import EaseOutTimer, SScrollTimer
 from services.events import Events, event_bus
 
@@ -176,15 +178,15 @@ class SSmoothScrollBar(ScrollBar):
         self.delta = 1 / self.refresh_rate
 
     def _tick(self, _: float) -> None:
-        if not self.animating_objs:
+        if not self.animating_objs and not self.debug_forces:
             self._timer.setValue(self.value())
-            if not self.debug_forces:
-                return
+            return
         value = self._timer.getValue()
         if value != self.value():
             self.origin_setValue(value)
             clamped = self.value()
             if clamped != value:
+                self._timer.reset()
                 self._timer.setValue(clamped)
         if _debugging_enabled(self._area):
             overlay = getattr(self._area, '_overlay', None)
@@ -447,10 +449,20 @@ class SListWidget(ListWidget):
         self._overlay = LimitOverlay(self)
         self._sync_overlay()
 
+        original = self.scrollDelegate
         self.scrollDelegate = SSmoothDelegate(self)
+        self.viewport().removeEventFilter(original)
+        original.vScrollBar.setForceHidden(True)
+        original.hScrollBar.setForceHidden(True)
         self.viewport().installEventFilter(self)
 
         event_bus.subscribe(Events.TICK_16MS, self._tick)
+
+    @override
+    def clear(self) -> None:
+        self.scrollDelegate.vScrollBar.animating_objs.clear()
+        self.scrollDelegate.hScrollBar.animating_objs.clear()
+        super().clear()
 
     @override
     def setItemWidget(self, item: QListWidgetItem, widget: QWidget) -> None:
@@ -537,6 +549,67 @@ class SListWidget(ListWidget):
             or self.rlmtimer.is_animating
         ):
             self._overlay.update()
+
+
+class PagedCardList[Card: QWidget](SListWidget):
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.cards: list[Card] = []
+        self.visible_rows = range(0)
+        self.setUniformItemSizes(True)
+
+    def addCard(self, item: QListWidgetItem, card: Card) -> None:
+        card.setParent(self.viewport())
+        card.hide()
+        self.cards.append(card)
+        self.addItem(item)
+
+    @override
+    def clear(self) -> None:
+        self.visible_rows = range(0)
+        for card in self.cards:
+            releaseWidget(card)
+        self.cards.clear()
+        super().clear()
+
+    @override
+    def itemWidget(self, item: QListWidgetItem) -> Card | None:
+        row = self.row(item)
+        return self.cards[row] if 0 <= row < len(self.cards) else None
+
+    @override
+    def showEvent(self, event: QShowEvent) -> None:
+        super().showEvent(event)
+        self._syncCards()
+
+    @override
+    def scrollContentsBy(self, dx: int, dy: int) -> None:
+        self._syncCards()
+        self.viewport().update()
+
+    @override
+    def doItemsLayout(self) -> None:
+        super().doItemsLayout()
+        self._syncCards()
+
+    def _syncCards(self) -> None:
+        if not self.isVisible() or not self.cards:
+            return
+        viewport = self.viewport()
+        first = self.indexAt(QPoint(0, 0)).row()
+        if first < 0:
+            return
+        last = self.indexAt(QPoint(0, viewport.height() - 1)).row()
+        rows = range(first, last + 1 if last >= 0 else len(self.cards))
+        for row in self.visible_rows:
+            if row not in rows:
+                self.cards[row].hide()
+        for row in rows:
+            card = self.cards[row]
+            card.setGeometry(self.visualItemRect(self.item(row)).adjusted(8, 0, 0, 0))
+            if card.isHidden():
+                card.show()
+        self.visible_rows = rows
 
 
 class SScrollArea(SmoothScrollArea):

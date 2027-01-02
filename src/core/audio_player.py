@@ -112,6 +112,8 @@ def _getCpuLoad() -> float:
 class DevicesInfo:
     display_name: str
     index: int
+    wasapi_index: int | None = None
+    mix_rate: int | None = None
 
 
 def getAudioDevices() -> list[DevicesInfo]:
@@ -120,6 +122,40 @@ def getAudioDevices() -> list[DevicesInfo]:
     for i, dev in enumerate(devices):
         if dev['max_output_channels'] > 0:
             result.append(DevicesInfo(display_name=dev['name'], index=i))
+    if sys.platform != 'win32' or not result:
+        return result
+    try:
+        hosts = sd.query_hostapis()
+    except sd.PortAudioError:
+        return result
+    for host_id, host in enumerate(hosts):
+        if host['name'] != 'Windows WASAPI':
+            continue
+        outputs = [d for d in result if devices[d.index]['hostapi'] == host_id]
+        default = host['default_output_device']
+        for device in result:
+            api = devices[device.index]['hostapi']
+            if not 0 <= api < len(hosts):
+                continue
+            if api == host_id:
+                device.wasapi_index = device.index
+            elif hosts[api]['name'] in ('MME', 'Windows DirectSound'):
+                matches = [
+                    d.index for d in outputs if d.display_name == device.display_name
+                ]
+                if len(matches) == 1:
+                    device.wasapi_index = matches[0]
+                elif (
+                    device is result[0]
+                    and hosts[api]['name'] == 'MME'
+                    and any(d.index == default for d in outputs)
+                ):
+                    device.wasapi_index = default
+            if device.wasapi_index is not None:
+                device.mix_rate = int(
+                    devices[device.wasapi_index]['default_samplerate']
+                )
+        break
     return result
 
 
@@ -198,7 +234,7 @@ class AudioPlayer(QObject):
             Qt.ConnectionType.QueuedConnection,
         )
 
-        self._BLOCK_SIZE = 2048
+        self._BLOCK_SIZE = self.sample_rate // 100
 
         self._audio_queue: Queue[tuple[np.ndarray, int, float | None] | None] = Queue(
             maxsize=_PRODUCER_QUEUE_BLOCKS
@@ -246,7 +282,18 @@ class AudioPlayer(QObject):
             dialog.yesButton.setText('OK')
             dialog.exec()
             sys.exit(1)
-        self._device_id: int = devices[0].index
+        index = cfg.output_device_index
+        device = devices[index] if 0 <= index < len(devices) else devices[0]
+        self._device_id = device.index
+        self._wasapi_index = device.wasapi_index
+        self.mix_rate = device.mix_rate
+        if self.mix_rate:
+            self.sample_rate = self.mix_rate
+            self.output_channels = 2
+            try:
+                self.prepareStream()
+            except sd.PortAudioError:
+                self._logger.warning('Could not prepare output stream', exc_info=True)
         self.fft_queue: Queue[
             tuple[int, int, int, float, np.ndarray, np.ndarray, np.ndarray] | None
         ] = Queue(maxsize=8)
@@ -401,11 +448,14 @@ class AudioPlayer(QObject):
         self._track_origin = 0
         self._track_transition_end = 0
         self._track_frames = None
+        rate_changed = self.sample_rate != prepared.sample_rate
         self.sample_rate = prepared.sample_rate
         self.samples = prepared.samples
         self.channels = prepared.channels
-        self.output_channels = 2
-        self.setEqualizer()
+        if self.stream is None:
+            self.output_channels = 2
+        if rate_changed:
+            self.setEqualizer()
 
         self.current_index = 0
         self._producer_index = 0
@@ -452,30 +502,61 @@ class AudioPlayer(QObject):
             self._startStream()
 
     def load(self, audio: PatchedAudioSegment) -> None:
-        with self._lock:
-            self._stopProducer()
-            self.stop(drain_stream=False)
-            if self.stream:
-                self.stream.close()
-                self.stream = None
-
-            self._applyAudio(audio)
-            self._resetGrowingFile()
-            self._ensureStream()
+        self.loadPrepared(self.prepareBuffer(audio))
 
     def loadPrepared(self, prepared: PreparedAudioBuffer) -> None:
         with self._lock:
-            self._stopProducer()
-            # The stream is closed and rebuilt right after this, so there is no
-            # point draining its queue first.
             self.stop(drain_stream=False)
-            if self.stream:
-                self.stream.close()
-                self.stream = None
+            self._loadTrack(prepared, None)
 
-            self._applyPreparedBuffer(prepared)
-            self._resetGrowingFile()
-            self._ensureStream()
+    def unload(self) -> None:
+        with self._lock:
+            self.stop(drain_stream=False)
+            self._applyPreparedBuffer(
+                PreparedAudioBuffer(
+                    np.empty((0, self.channels), np.float32),
+                    self.sample_rate,
+                    self.channels,
+                )
+            )
+
+    def _loadTrack(self, prepared: PreparedAudioBuffer, path: Path | None) -> None:
+        if self.stream and self.sample_rate != prepared.sample_rate:
+            self.stream.close()
+            self.stream = None
+        self._applyPreparedBuffer(prepared)
+        if path is not None:
+            assert isinstance(prepared.samples, PcmBuffer)
+            self._growing_file_path = path
+            self._growing_file_complete = False
+            self._growing_file_last_decode = time.perf_counter()
+            self._growing_stream_mode = True
+            self._growing_stream_buffer = prepared.samples
+        self._ensureStream()
+
+    def startPrepared(
+        self,
+        prepared: PreparedAudioBuffer,
+        path: Path | None,
+        gain: float,
+        position: float | None,
+        paused: bool,
+        current: Callable[[], bool],
+    ) -> bool:
+        with self._lock:
+            if not current():
+                return False
+            self._loadTrack(prepared, path)
+            self.setGain(gain)
+            if position is not None:
+                self.setPosition(min(position, self.getLength()))
+            if paused:
+                self.is_paused = True
+                return True
+            self._startProducer()
+            sequence = self._producer_seq
+        self._startBufferedStream(sequence)
+        return True
 
     @staticmethod
     def convertBuffer(
@@ -760,39 +841,11 @@ class AudioPlayer(QObject):
         channels: int,
     ) -> None:
         with self._lock:
-            self._stopProducer()
-            self.stop(clear_growing_file=False, drain_stream=False)
-            if self.stream:
-                self.stream.close()
-                self.stream = None
-
-            self._timeline = None
-            self._queued_restore = None
-            self._track_origin = 0
-            self._track_transition_end = 0
-            self._track_frames = None
-            self.sample_rate = sample_rate
-            self.setEqualizer()
-            self.samples = PcmBuffer(PcmFile(), channels)
-            self.channels = channels
-            self.output_channels = channels
-            self.current_index = 0
-            self._producer_index = 0
-            self._prepared_start_index = 0
-            self._prepared_end_index = 0
-            self._clearQueue()
-            self._producer_target_lead = _PRODUCER_EARLY_LEAD
-            self._resetAnalysis()
-            self._playback_time = 0.0
-            self.is_playing = False
-            self.is_paused = False
-            self._growing_file_path = file_path
-            self._growing_file_complete = False
-            self._growing_file_size = 0
-            self._growing_file_last_decode = time.perf_counter()
-            self._growing_stream_mode = True
-            self._growing_stream_buffer = self.samples
-            self._ensureStream()
+            self.stop(drain_stream=False)
+            buffer = PcmBuffer(PcmFile(), channels)
+            self._loadTrack(
+                PreparedAudioBuffer(buffer, sample_rate, channels), file_path
+            )
 
     def appendGrowingStreamPcm(
         self,
@@ -959,23 +1012,24 @@ class AudioPlayer(QObject):
         with self._lock:
             if self._sampleCount() == 0:
                 return
-            if self.is_paused:
-                self._clearQueue()
-                self._startProducer()
-                self._startStream()
-                self.is_playing = True
-                self.is_paused = False
-            else:
+            if not self.is_paused:
                 self.stop(clear_growing_file=self._growing_file_path is None)
-                self.current_index = 0
-                self._producer_index = 0
-                self._prepared_start_index = 0
-                self._prepared_end_index = 0
-                self._clearQueue()
-                self._startProducer()
-                self._startStream()
-                self.is_playing = True
-                self.is_paused = False
+            self._clearQueue()
+            self._ensureStream()
+            self._startProducer()
+            sequence = self._producer_seq
+        self._startBufferedStream(sequence)
+
+    def _startBufferedStream(self, sequence: int) -> None:
+        with self._audio_queue.not_empty:
+            if not self._audio_queue.queue and self._producer_running:
+                self._audio_queue.not_empty.wait(0.008)
+        with self._lock:
+            if sequence != self._producer_seq or not self._sampleCount():
+                return
+            self._startStream()
+            self.is_playing = True
+            self.is_paused = False
 
     def playFromPosition(self, seconds: float) -> None:
         self._last_seek_at = time.perf_counter()
@@ -993,17 +1047,8 @@ class AudioPlayer(QObject):
             self._producer_target_lead = self._producerDesiredLead()
             self._clearQueue()
             self._startProducer()
-
-        deadline = time.perf_counter() + 0.25
-        while self._audio_queue.empty() and time.perf_counter() < deadline:
-            time.sleep(0.001)
-
-        with self._lock:
-            if not self._producer_running or self._sampleCount() == 0:
-                return
-            self._startStream()
-            self.is_playing = True
-            self.is_paused = False
+            sequence = self._producer_seq
+        self._startBufferedStream(sequence)
 
     def playFromLivePosition(self, position_provider: Callable[[], float]) -> None:
         """Start playback aligned with another advancing player."""
@@ -1022,14 +1067,15 @@ class AudioPlayer(QObject):
             self._clearQueue()
             started_at = time.perf_counter()
             self._startProducer()
+            sequence = self._producer_seq
 
-        deadline = time.perf_counter() + 0.25
-        while self._audio_queue.empty() and time.perf_counter() < deadline:
-            time.sleep(0.001)
+        with self._audio_queue.not_empty:
+            if not self._audio_queue.queue:
+                self._audio_queue.not_empty.wait(0.008)
         startup_seconds = time.perf_counter() - started_at
 
         with self._lock:
-            if not self._producer_running or self._sampleCount() == 0:
+            if sequence != self._producer_seq or self._sampleCount() == 0:
                 return
             self._stopProducer()
             self._playback_time = max(
@@ -1044,17 +1090,8 @@ class AudioPlayer(QObject):
             self._prepared_end_index = self.current_index
             self._clearQueue()
             self._startProducer()
-
-        deadline = time.perf_counter() + 0.25
-        while self._audio_queue.empty() and time.perf_counter() < deadline:
-            time.sleep(0.001)
-
-        with self._lock:
-            if not self._producer_running or self._sampleCount() == 0:
-                return
-            self._startStream()
-            self.is_playing = True
-            self.is_paused = False
+            sequence = self._producer_seq
+        self._startBufferedStream(sequence)
 
     def pause(self) -> None:
         with self._lock:
@@ -1379,28 +1416,34 @@ class AudioPlayer(QObject):
             self._ensureStream()
 
     def _ensureStream(self) -> None:
-        if self.stream is None:
-            channels = self.output_channels
-            try:
-                self.stream = sd.OutputStream(
-                    samplerate=self.sample_rate,
-                    channels=channels,
-                    callback=self._audio_callback,
-                    blocksize=self._BLOCK_SIZE,
-                    dtype='float32',
-                    device=self._device_id,
-                )
-            except sd.PortAudioError:
-                channels = 1
-                self.stream = sd.OutputStream(
-                    samplerate=self.sample_rate,
-                    channels=channels,
-                    callback=self._audio_callback,
-                    blocksize=self._BLOCK_SIZE,
-                    dtype='float32',
-                    device=self._device_id,
-                )
-            self.output_channels = channels
+        if self.stream is not None:
+            return
+        self._BLOCK_SIZE = max(64, min(2048, self.sample_rate // 100))
+        for device in (self._wasapi_index, self._device_id):
+            if device is None:
+                continue
+            for channels in (self.output_channels, 1):
+                try:
+                    self.stream = sd.OutputStream(
+                        samplerate=self.sample_rate,
+                        channels=channels,
+                        callback=self._audio_callback,
+                        blocksize=self._BLOCK_SIZE,
+                        dtype='float32',
+                        device=device,
+                        latency='low',
+                        extra_settings=(
+                            sd.WasapiSettings(auto_convert=True)
+                            if device == self._wasapi_index
+                            else None
+                        ),
+                    )
+                except sd.PortAudioError:
+                    if channels == 1 and device == self._device_id:
+                        raise
+                    continue
+                self.output_channels = channels
+                return
 
     def _startStream(self) -> None:
         self._ensureStream()
@@ -1684,8 +1727,13 @@ class AudioPlayer(QObject):
     def _audio_callback(
         self, outdata: np.ndarray, frames: int, _time_info: Any, _status: Any
     ) -> None:
-        with self._lock:
+        if not self._lock.acquire(timeout=0.002):
+            outdata.fill(0)
+            return
+        try:
             self._renderAudio(outdata, frames, _time_info, _status)
+        finally:
+            self._lock.release()
 
     def _renderAudio(
         self, outdata: np.ndarray, frames: int, _time_info: Any, _status: Any
@@ -1982,7 +2030,6 @@ class AudioPlayer(QObject):
     def _producerLoop(self, producer_seq: int) -> None:
         processor = AudioProcessor()
         finished = False
-        _getCpuLoad()
         while self._producer_running and producer_seq == self._producer_seq:
             with self._lock:
                 if self._timeline is not None:
@@ -2125,7 +2172,7 @@ class AudioPlayer(QObject):
 
             if waiting_for_growing_file or self._waitingForGrowingFile():
                 self.refreshGrowingFile()
-                time.sleep(0.05)
+                time.sleep(0.005 if self._growing_stream_mode else 0.05)
                 continue
 
             time.sleep(0.02)
@@ -2140,6 +2187,11 @@ class AudioPlayer(QObject):
 
     def setOutputDevice(self, device: DevicesInfo) -> None:
         with self._lock:
+            if (
+                self._device_id == device.index
+                and self._wasapi_index == device.wasapi_index
+            ):
+                return
             was_playing = self.is_playing or (
                 self.stream is not None and self.stream.active
             )
@@ -2153,7 +2205,14 @@ class AudioPlayer(QObject):
                 self.stream = None
 
             self._device_id = device.index
+            self._wasapi_index = device.wasapi_index
+            self.mix_rate = device.mix_rate
+            self.output_channels = 2
 
+            if self.mix_rate and not self._sampleCount():
+                self.sample_rate = self.mix_rate
+                self.setEqualizer()
+                self._ensureStream()
             if was_playing:
                 self._startProducer()
                 self._startStream()

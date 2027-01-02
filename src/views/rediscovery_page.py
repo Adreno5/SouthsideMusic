@@ -22,10 +22,9 @@ from core.favorites import favorites_manager
 from core.downloader import asyncTask
 from core.i18n import bindText, tr
 from core.models import CloudFolderInfo, LocalFolderInfo, SongStorable
-from core.qt_utils import clearListWidget
 from core.rediscovery import RediscoveryMode, getListeningHistory, getRediscoverySongs
 from services.events import Events, event_bus
-from views.list_widget import SListWidget, setTransparentBackground
+from views.list_widget import PagedCardList, setTransparentBackground
 from views.song_card import _SongCardItem
 
 if TYPE_CHECKING:
@@ -44,7 +43,6 @@ class RediscoveryPage(QWidget):
         self._cloud_songs: list[SongStorable] = []
         self._songs: list[SongStorable] = []
         self._source_ids: tuple[str, ...] = ()
-        self._song_cards: list[_SongCardItem] = []
         self._date_labels: list[tuple[CaptionLabel, str]] = []
         self._history: dict[str, float] = {}
         self._next_song_index = 0
@@ -86,7 +84,8 @@ class RediscoveryPage(QWidget):
         bindText(self.refresh_button, 'rediscovery.refresh')
         actions.addWidget(self.refresh_button)
         layout.addLayout(actions)
-        self.song_viewer = SListWidget(self)
+        self.song_viewer = PagedCardList[_SongCardItem](self)
+        self._song_cards = self.song_viewer.cards
         layout.addWidget(self.song_viewer, 1)
         self.summary = CaptionLabel(self)
         self.summary.setWordWrap(True)
@@ -156,6 +155,7 @@ class RediscoveryPage(QWidget):
         refresh_seq = self._refresh_seq
         self._load_timer.stop()
         self._building_batch = True
+        self._batch_target_index = 0
         source = list(self._sourceSongs())
         current = self.ctx.playing_manager.current_song
         previous_ids = {str(song.id) for song in self._songs[:40]} if rotate else None
@@ -183,8 +183,7 @@ class RediscoveryPage(QWidget):
                 return
             self._songs = songs
             self._history = history
-            clearListWidget(self.song_viewer)
-            self._song_cards.clear()
+            self.song_viewer.clear()
             self._date_labels.clear()
             self._next_song_index = 0
             self._building_batch = False
@@ -225,9 +224,7 @@ class RediscoveryPage(QWidget):
             date_label.setWordWrap(True)
             self._updateDate(date_label, str(song.id))
             cast(QHBoxLayout, card.layout()).addWidget(date_label)
-            self.song_viewer.addItem(item)
-            self.song_viewer.setItemWidget(item, card)
-            self._song_cards.append(card)
+            self.song_viewer.addCard(item, card)
             self._date_labels.append((date_label, str(song.id)))
             end = index + 1
             if time.perf_counter() >= deadline:
@@ -331,7 +328,10 @@ class RediscoveryPage(QWidget):
     @override
     def showEvent(self, event: QShowEvent) -> None:
         super().showEvent(event)
-        self._queueSongBatch()
+        if self._building_batch and self._next_song_index < self._batch_target_index:
+            self._load_timer.start(1)
+        else:
+            self._queueSongBatch()
 
     @override
     def hideEvent(self, event: QHideEvent) -> None:

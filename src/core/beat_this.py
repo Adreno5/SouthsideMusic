@@ -22,12 +22,13 @@ from typing import TYPE_CHECKING, Any
 import requests
 
 from core.config import cfg
-from core.downloader import downloadFile
+from core.downloader import DetailCallback, DownloadDetail, downloadFile
+from core.model_proxy import modelProxies, proxyLabel
 from core.onnx_runtime import (
     getOnnxRuntimeHardware,
-    installLock,
     installOnnxRuntime,
     isOnnxRuntimeReady,
+    modelInstall,
     runtimePath,
 )
 from core.worker_output import cleanOutput, decodeOutput
@@ -229,10 +230,13 @@ def _sha256File(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _hfSiblings(repository: str) -> tuple[str, dict[str, dict[str, Any]]]:
+def _hfSiblings(
+    repository: str, proxies: dict[str, str]
+) -> tuple[str, dict[str, dict[str, Any]]]:
     with requests.get(
         f'https://huggingface.co/api/models/{repository}',
         params={'blobs': 'true'},
+        proxies=proxies,
         timeout=30,
     ) as response:
         response.raise_for_status()
@@ -249,6 +253,7 @@ def _downloadModelFile(
     filename: str,
     destination: Path,
     progress: Callable[[float], None],
+    detail: DetailCallback | None,
 ) -> int:
     size = int(entry.get('size', 0))
     lfs = entry.get('lfs') or {}
@@ -258,14 +263,19 @@ def _downloadModelFile(
         and (not size or destination.stat().st_size == size)
         and (not sha256 or _sha256File(destination) == sha256)
     ):
+        if detail:
+            detail(DownloadDetail(f'{filename}  ·  cache ✓'))
         return destination.stat().st_size
     destination.parent.mkdir(parents=True, exist_ok=True)
+    url = f'https://huggingface.co/{repository}/resolve/{revision}/{filename}'
     downloadFile(
-        f'https://huggingface.co/{repository}/resolve/{revision}/{filename}',
+        url,
         destination,
         progress,
         sha256=sha256,
         size=size or None,
+        detail=detail,
+        proxies=modelProxies(url),
     )
     return destination.stat().st_size
 
@@ -275,8 +285,18 @@ def _installModel(
     progress: Callable[[str, float], None],
     start: float,
     end: float,
+    detail: DetailCallback | None,
 ) -> None:
-    revision, siblings = _hfSiblings(BEAT_THIS_REPOSITORY)
+    progress(PROGRESS_DOWNLOAD_MODEL, start)
+    proxies = modelProxies(f'https://huggingface.co/api/models/{BEAT_THIS_REPOSITORY}')
+    if detail:
+        detail(
+            DownloadDetail(
+                f'Hugging Face  ·  {BEAT_THIS_REPOSITORY}  ·  '
+                + proxyLabel(proxies.get('https', ''))
+            )
+        )
+    revision, siblings = _hfSiblings(BEAT_THIS_REPOSITORY, proxies)
     required = (BEAT_THIS_FRONTEND_FILE, spec.file)
     for filename in required:
         if filename not in siblings:
@@ -285,7 +305,6 @@ def _installModel(
     total = sum(sizes.values()) or (spec.size_mb + 5) * 1024**2
     download_end = start + (end - start) * 0.85
     completed = 0
-    progress(PROGRESS_DOWNLOAD_MODEL, start)
 
     def report(base: int, file_size: int) -> Callable[[float], None]:
         def write(value: float) -> None:
@@ -307,6 +326,7 @@ def _installModel(
         BEAT_THIS_FRONTEND_FILE,
         _frontendPath(),
         report(completed, file_size),
+        detail,
     )
     completed += file_size
     model_path = _modelPath(spec)
@@ -318,6 +338,7 @@ def _installModel(
         spec.file,
         model_path,
         report(completed, file_size),
+        detail,
     )
     progress(PROGRESS_CHECK_MODEL, start + (end - start) * 0.95)
     _runWorker([
@@ -340,10 +361,14 @@ def _installModel(
     os.replace(temporary, _modelDir(spec) / '.ready.json')
 
 
-def installBeatThis(model_name: str, progress: Callable[[str, float], None]) -> None:
+def installBeatThis(
+    model_name: str,
+    progress: Callable[[str, float], None],
+    detail: DetailCallback | None = None,
+) -> None:
     spec = getBeatThisModel(model_name)
     hardware = getOnnxRuntimeHardware()
-    with installLock:
+    with modelInstall(progress):
         if isBeatThisReady(spec.name):
             progress(PROGRESS_READY, 1.0)
             return
@@ -358,18 +383,15 @@ def installBeatThis(model_name: str, progress: Callable[[str, float], None]) -> 
             )
         if runtime_missing:
             installOnnxRuntime(
-                lambda message, fraction: progress(message, fraction * 0.3)
+                lambda message, fraction: progress(message, fraction * 0.3), detail
             )
         if not _modelReady(spec):
-            shutdownBeatThisWorker()
-            _installModel(spec, progress, 0.3 if runtime_missing else 0.0, 1.0)
+            _worker_client.stop()
+            _installModel(spec, progress, 0.3 if runtime_missing else 0.0, 1.0, detail)
         progress(PROGRESS_READY, 1.0)
 
 
-def _runWorker(
-    arguments: list[str],
-    cancelled: Callable[[], bool] | None = None,
-) -> str | None:
+def _runWorker(arguments: list[str]) -> str:
     environment = os.environ.copy()
     environment.update({
         'HF_HUB_OFFLINE': '1',
@@ -379,57 +401,18 @@ def _runWorker(
         'PYTHONIOENCODING': 'utf-8',
     })
     worker = Path(__file__).with_name('beat_this_worker.py')
-    with subprocess.Popen(
+    completed = subprocess.run(
         [sys.executable, '-I', str(worker), *arguments],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         env=environment,
+        timeout=180,
         creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0,
-    ) as process:
-        if process.stdout is None:
-            raise RuntimeError('Beat This worker output is unavailable')
-        lines: queue.Queue[bytes | None] = queue.Queue()
-
-        def _readOutput() -> None:
-            try:
-                for line in process.stdout:  # type: ignore[union-attr]
-                    lines.put(line)
-            finally:
-                lines.put(None)
-
-        reader = threading.Thread(target=_readOutput, daemon=True)
-        reader.start()
-        output: list[bytes] = []
-
-        def _stopWorker() -> None:
-            if process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
-
-        while True:
-            if cancelled is not None and cancelled():
-                _stopWorker()
-                reader.join(timeout=1)
-                return None
-            try:
-                raw = lines.get(timeout=0.2)
-            except queue.Empty:
-                continue
-            if raw is None:
-                break
-            output.append(raw)
-        process.wait()
-        reader.join()
-        worker_output = cleanOutput(decodeOutput(b''.join(output)))
-        if process.returncode:
-            raise RuntimeError(
-                worker_output[-6000:].strip() or 'Beat This worker failed'
-            )
-        return worker_output
+    )
+    output = cleanOutput(decodeOutput(completed.stdout))
+    if completed.returncode:
+        raise RuntimeError(output[-6000:].strip() or 'Beat This worker failed')
+    return output
 
 
 class _BeatWorkerClient:
@@ -444,6 +427,9 @@ class _BeatWorkerClient:
 
     def shutdown(self) -> None:
         self._closing = True
+        self.stop()
+
+    def stop(self) -> None:
         with self._lock:
             self._stop()
 
@@ -473,7 +459,7 @@ class _BeatWorkerClient:
         on_partial: Callable[[dict[str, Any]], None] | None,
     ) -> dict[str, Any] | None:
         with self._lock:
-            if cancelled():
+            if self._closing or cancelled():
                 return None
             if (
                 self._process is None
@@ -494,7 +480,7 @@ class _BeatWorkerClient:
             cancel_sent = False
             cancel_deadline = 0.0
             while True:
-                if not cancel_sent and cancelled():
+                if not cancel_sent and (self._closing or cancelled()):
                     cancel_sent = True
                     cancel_deadline = time.monotonic() + 10.0
                     self._send(process, {'cancel': request_id})
@@ -649,7 +635,7 @@ class _BeatWorkerClient:
         while True:
             if self._closing:
                 self._stop()
-                raise RuntimeError('Beat This worker stopped')
+                return
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 self._stop()

@@ -33,7 +33,6 @@ from core.beat_effects import (
     flashWhite,
 )
 from core.color import mixColor
-from core.downloader import asyncTask
 from core.lyrics import LyricInfo, LyricTrack, YRCLyricInfo
 from core.qt_utils import toQtInt
 from core.smooth import EaseOutTimer, SScrollTimer
@@ -148,7 +147,6 @@ class LyricsViewer(QOpenGLWidget):
         self._updateFonts()
         self._app.fontChanged.connect(self._updateFonts)
         event_bus.subscribe(Events.REPAINT, self._onRepaintTick)
-        event_bus.subscribe(Events.PLAY_STORABLE, lambda _: self.prewarmFontMetrics())
         event_bus.subscribe(
             Events.LYRICS_SCROLLING_DURATION_CHANGED,
             lambda v: setattr(self.scroller, 'duration', int(v)),
@@ -171,23 +169,14 @@ class LyricsViewer(QOpenGLWidget):
 
     def prewarmFontMetrics(self) -> None:
         self._text_width_map.clear()
-        asyncTask(self._doPrewarm, (), self)
-
-    def _doPrewarm(self) -> None:
-        time.sleep(2)
-        widths = self._text_width_map
-        metrics = self.metri
-        all_texts: set[str] = set()
-        for line in self._mgr.parsed:
-            all_texts.add(line.content)
-        for line in self._transmgr.parsed:
-            all_texts.add(line.content)
-        for line in self._ymgr.parsed:
-            all_texts.add(line.content)
-            for char in line.chars:
-                all_texts.add(char.char)
-        for text in all_texts:
-            widths[text] = metrics.horizontalAdvance(text)
+        self._yrc_width_cache.clear()
+        if not self.isVisible():
+            return
+        lines = self._ymgr.parsed or self._mgr.parsed
+        count = max(1, int(self.height() / max(1, self.font_height)))
+        first = max(0, self._view_current_index - count // 2)
+        for line in lines[first : first + count]:
+            self._textWidth(line.content.strip())
 
     def _onRepaintTick(self, multiple_factor: float = 1.0) -> None:
         if not self.isVisible():

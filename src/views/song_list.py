@@ -6,24 +6,30 @@ from typing import override
 
 from PySide6.QtCore import QModelIndex, QSize, QTimer
 from PySide6.QtGui import QResizeEvent, QShowEvent
-from PySide6.QtWidgets import QListWidget, QStyleOptionViewItem
+from PySide6.QtWidgets import QListWidget, QListWidgetItem, QStyleOptionViewItem
 from qfluentwidgets import ListItemDelegate
 
 from core.models import SongStorable
+from core.qt_utils import releaseWidget
 from views.list_widget import SListWidget
 from views.song_card import _SongCardItem
+
+_ROW_HEIGHT = 62
 
 
 class _SongListDelegate(ListItemDelegate):
     @override
     def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex) -> QSize:
-        return QSize(0, 62)
+        return QSize(0, _ROW_HEIGHT)
 
 
 class SongListWidget(SListWidget):
-    def __init__(self, create_card: Callable[[SongStorable], _SongCardItem]) -> None:
+    def __init__(
+        self,
+        bind_card: Callable[[SongStorable, _SongCardItem | None], _SongCardItem],
+    ) -> None:
         super().__init__()
-        self._create_card = create_card
+        self._bind_card = bind_card
         self._songs: list[SongStorable] = []
         self._cards: dict[int, _SongCardItem] = {}
         self._card_timer = QTimer(self)
@@ -32,70 +38,61 @@ class SongListWidget(SListWidget):
         self.setItemDelegate(_SongListDelegate(self))
         self.setUniformItemSizes(True)
         self.setSelectionMode(QListWidget.SelectionMode.SingleSelection)
-        self.verticalScrollBar().valueChanged.connect(self._queueCards)
-        self.verticalScrollBar().rangeChanged.connect(self._queueCards)
+        self.verticalScrollBar().valueChanged.connect(self._syncCards)
 
     def setSongs(self, songs: list[SongStorable]) -> None:
-        for row in tuple(self._cards):
-            self._removeCard(row)
+        self._card_timer.stop()
+        self._songs = []
+        for card in self._cards.values():
+            releaseWidget(card)
+        self._cards.clear()
         self.clear()
-        self._songs = songs
         self.addItems([''] * len(songs))
         self.scrollToTop()
-        self._queueCards()
+        self._songs = songs
+        if self.isVisible() and songs:
+            self._card_timer.start(0)
 
     def cards(self) -> ValuesView[_SongCardItem]:
         return self._cards.values()
 
     @override
+    def itemWidget(self, item: QListWidgetItem) -> _SongCardItem | None:
+        return self._cards.get(self.row(item))
+
+    @override
     def showEvent(self, event: QShowEvent) -> None:
         super().showEvent(event)
-        self._queueCards()
+        self._card_timer.start(0)
 
     @override
     def resizeEvent(self, event: QResizeEvent) -> None:
         super().resizeEvent(event)
-        self._queueCards()
-
-    def _queueCards(self) -> None:
-        if self.isVisible() and not self._card_timer.isActive():
+        if self.isVisible():
             self._card_timer.start(0)
-
-    def _removeCard(self, row: int) -> None:
-        card = self._cards.pop(row)
-        card.releaseResources()
-        card.hide()
-        self.removeItemWidget(self.item(row))
 
     def _syncCards(self) -> None:
         if not self.isVisible() or not self._songs:
             return
-        viewport = self.viewport().rect()
-        start, end = 0, len(self._songs)
-        while start < end:
-            middle = (start + end) // 2
-            if self.visualItemRect(self.item(middle)).bottom() < viewport.top():
-                start = middle + 1
-            else:
-                end = middle
-        end = start
-        while end < len(self._songs):
-            if self.visualItemRect(self.item(end)).top() > viewport.bottom():
-                break
-            end += 1
-
-        rows = range(max(0, start - 1), min(len(self._songs), end + 1))
-        for row in tuple(self._cards):
-            if row not in rows:
-                self._removeCard(row)
+        height = self.viewport().height()
+        count = min(len(self._songs), (height + _ROW_HEIGHT - 1) // _ROW_HEIGHT + 1)
+        start = min(self.verticalOffset() // _ROW_HEIGHT, len(self._songs) - count)
+        rows = range(start, start + count)
+        spare = [self._cards.pop(i) for i in tuple(self._cards) if i not in rows]
         deadline = time.perf_counter() + 0.006
         for row in rows:
-            if row not in self._cards:
-                if time.perf_counter() >= deadline:
-                    self._card_timer.start(1)
-                    break
-                card = self._create_card(self._songs[row])
+            card = self._cards.get(row)
+            if card is None:
+                if not spare and time.perf_counter() >= deadline:
+                    self._card_timer.start(0)
+                    continue
+                card = self._bind_card(self._songs[row], spare.pop() if spare else None)
                 self._cards[row] = card
-                QListWidget.setItemWidget(self, self.item(row), card)
-            if start <= row < end and not self._cards[row].load:
-                self._cards[row].loadDetailAndImage()
+            rect = self.visualItemRect(self.item(row)).adjusted(8, 0, 0, 0)
+            card.setGeometry(rect)
+            if card.isHidden():
+                card.show()
+            if not card.load and rect.bottom() >= 0 and rect.top() < height:
+                card.loadDetailAndImage()
+        for card in spare:
+            releaseWidget(card)

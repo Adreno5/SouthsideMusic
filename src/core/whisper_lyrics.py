@@ -22,12 +22,16 @@ from typing import TYPE_CHECKING, Any
 import requests
 
 from core.config import cfg
+from core.downloader import DetailCallback, DownloadDetail, fileProgress
+from core.model_proxy import modelProxies, proxyLabel
 from core.lyric_formats import LyricLine, LyricWord, parseYrc, toLrc, toYrc
 from core.onnx_runtime import (
+    downloadPip,
     getOnnxRuntimeHardware,
-    installLock,
     installOnnxRuntime,
     isOnnxRuntimeReady,
+    modelInstall,
+    pipInstall,
     runtimePath as onnxRuntimePath,
 )
 
@@ -37,7 +41,6 @@ if TYPE_CHECKING:
 _logger = logging.getLogger(__name__)
 WHISPER_DATA_DIR = Path(__file__).resolve().parents[2] / 'data' / 'whisper'
 WHISPER_PIPELINE_VERSION = 5
-_install_lock = installLock
 
 
 @dataclass(frozen=True)
@@ -172,11 +175,15 @@ def _downloadFile(
     progress: Callable[[float], None] | None = None,
     sha256: str | None = None,
     size: int | None = None,
+    detail: DetailCallback | None = None,
 ) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary = destination.with_name(destination.name + '.part')
     digest = hashlib.sha256()
-    with requests.get(url, stream=True, timeout=(15, 60)) as response:
+    report = fileProgress(destination, progress, size, detail)
+    with requests.get(
+        url, stream=True, timeout=(15, 60), proxies=modelProxies(url)
+    ) as response:
         response.raise_for_status()
         expected = int(response.headers.get('content-length', 0))
         received = 0
@@ -187,8 +194,8 @@ def _downloadFile(
                 output.write(chunk)
                 digest.update(chunk)
                 received += len(chunk)
-                if progress is not None and (size or expected):
-                    progress(min(1.0, received / (size or expected)))
+                if report:
+                    report(received, size or expected)
     if (
         received == 0
         or (expected and received != expected)
@@ -198,6 +205,13 @@ def _downloadFile(
     if sha256 and digest.hexdigest() != sha256:
         raise ValueError(f'SHA256 mismatch: {destination.name}')
     os.replace(temporary, destination)
+    if detail:
+        detail(
+            DownloadDetail(
+                f'{destination.name}  ·  {received:,} B'
+                + ('  ·  SHA256 ✓' if sha256 else '  ✓')
+            )
+        )
 
 
 def _runWorker(
@@ -295,10 +309,14 @@ def _runWorker(
         return output
 
 
-def installWhisper(model_name: str, progress: Callable[[str, float], None]) -> None:
+def installWhisper(
+    model_name: str,
+    progress: Callable[[str, float], None],
+    detail: DetailCallback | None = None,
+) -> None:
     model = getWhisperModel(model_name)
     hardware = getWhisperHardware()
-    with _install_lock:
+    with modelInstall(progress):
         WHISPER_DATA_DIR.mkdir(parents=True, exist_ok=True)
         needed = model.size_mb * 1024**2
         if not _runtimeReady():
@@ -312,7 +330,7 @@ def installWhisper(model_name: str, progress: Callable[[str, float], None]) -> N
             )
         if not isOnnxRuntimeReady():
             installOnnxRuntime(
-                lambda message, fraction: progress(message, fraction * 0.25)
+                lambda message, fraction: progress(message, fraction * 0.25), detail
             )
         if not _runtimeReady():
             progress('Downloading runtime installer', 0.25)
@@ -322,18 +340,7 @@ def installWhisper(model_name: str, progress: Callable[[str, float], None]) -> N
                 prefix='.install-', dir=runtime.parent
             ) as work:
                 directory = Path(work)
-                with requests.get(
-                    'https://pypi.org/pypi/pip/json', timeout=30
-                ) as response:
-                    response.raise_for_status()
-                    pip_info = response.json()
-                wheel = next(
-                    item
-                    for item in pip_info['urls']
-                    if item['filename'].endswith('.whl')
-                )
-                pip_path = directory / wheel['filename']
-                _downloadFile(wheel['url'], pip_path, sha256=wheel['digests']['sha256'])
+                pip_path = downloadPip(directory, detail)
                 packages = directory / 'packages'
                 dependencies = [
                     'ctranslate2>=4.6,<5',
@@ -349,38 +356,7 @@ def installWhisper(model_name: str, progress: Callable[[str, float], None]) -> N
                     progress(
                         'Installing ONNX Runtime and Whisper dependencies', fraction
                     )
-                    command = [
-                        sys.executable,
-                        '-I',
-                        '-c',
-                        "import runpy,sys; sys.path.insert(0,sys.argv.pop(1)); runpy.run_module('pip',run_name='__main__')",
-                        str(pip_path),
-                        'install',
-                        '--target',
-                        str(packages),
-                        '--index-url',
-                        'https://pypi.org/simple/',
-                        '--only-binary=:all:',
-                        '--disable-pip-version-check',
-                        '--no-input',
-                        '--no-compile',
-                        '--no-warn-script-location',
-                    ]
-                    if no_deps:
-                        command.append('--no-deps')
-                    completed = subprocess.run(
-                        [*command, *requirements],
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.STDOUT,
-                        encoding='utf-8',
-                        errors='replace',
-                        timeout=3600,
-                        creationflags=subprocess.CREATE_NO_WINDOW
-                        if os.name == 'nt'
-                        else 0,
-                    )
-                    if completed.returncode:
-                        raise RuntimeError(completed.stdout[-6000:].strip())
+                    pipInstall(pip_path, packages, requirements, no_deps, detail)
                 progress('Checking local runtime', 0.43)
                 _runWorker(['--probe', str(packages), hardware.device])
                 (packages / '.ready.json').write_text(
@@ -400,8 +376,18 @@ def installWhisper(model_name: str, progress: Callable[[str, float], None]) -> N
         directory.mkdir(parents=True, exist_ok=True)
         if not _modelReady(model.name):
             progress(f'Downloading Whisper {model.label}', 0.45)
+            url = f'https://huggingface.co/api/models/{model.repository}'
+            proxies = modelProxies(url)
+            if detail:
+                detail(
+                    DownloadDetail(
+                        f'Hugging Face  ·  {model.repository}  ·  '
+                        + proxyLabel(proxies.get('https', ''))
+                    )
+                )
             with requests.get(
-                f'https://huggingface.co/api/models/{model.repository}',
+                url,
+                proxies=proxies,
                 params={'blobs': 'true'},
                 timeout=30,
             ) as response:
@@ -454,7 +440,10 @@ def installWhisper(model_name: str, progress: Callable[[str, float], None]) -> N
                         _modelProgress,
                         sha256=sha256,
                         size=size or None,
+                        detail=detail,
                     )
+                elif detail:
+                    detail(DownloadDetail(f'{filename}  ·  cache ✓'))
                 sizes[filename] = destination.stat().st_size
                 downloaded += sizes[filename]
             progress('Checking Whisper model', 0.97)

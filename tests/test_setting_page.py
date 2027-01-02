@@ -22,6 +22,7 @@ from core import theme
 from core.app_context import AppContext
 from core.beat_this import BEAT_THIS_MODELS, getBeatThisModel
 from core.config import Config, _applyConfigJsonObject, _configToJsonObject, cfg
+from core.downloader import DownloadDetail
 from core.i18n import setLanguage, tr
 from core.whisper_lyrics import WHISPER_MODELS, getWhisperModel
 from services.events import Events, event_bus
@@ -36,6 +37,7 @@ class SettingPageTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls._app = cast(QApplication, QApplication.instance()) or QApplication([])
+        theme.loadUiFont(cls._app, '')
 
     @override
     def setUp(self) -> None:
@@ -312,6 +314,64 @@ class SettingPageTests(unittest.TestCase):
         )
         self._app.processEvents()
         self.assertIn('ONNX Runtime', self.page.beat_this_status_label.text())
+
+    def test_model_download_details_are_visible_and_reset_on_retry(self) -> None:
+        self.onnx_runtime_ready.return_value = False
+        self.page._onnx_runtime_ready = False
+        self.page._installOnnxRuntime()
+        self.page.whisper_install_button.click()
+        self.page.beat_this_install_button.click()
+        for panel in (
+            self.page.onnx_runtime_panel,
+            self.page.whisper_panel,
+            self.page.beat_this_panel,
+        ):
+            self.assertFalse(panel.isHidden())
+            self.assertEqual(panel.bar.height(), 16)
+            panel.report(DownloadDetail('model.bin', 0, 4000000000))
+            self._app.processEvents()
+            panel._started -= 2
+            panel.report(DownloadDetail('model.bin', 20000000, 4000000000))
+            self._app.processEvents()
+            self.assertIn('20.0 MB / 4.0 GB', panel.amount.text())
+            self.assertIn('MB/s', panel.speed.text())
+            self.assertIn(':', panel.eta.text())
+            self.assertIn('model.bin', panel.log.toPlainText())
+            self.assertTrue(panel.log.isReadOnly())
+            self.assertTrue(panel.timer.isActive())
+            panel._last_update -= 6
+            panel._tick()
+            self.assertEqual(panel.eta.text(), '—')
+            self.assertEqual(panel.speed.text(), '—')
+            panel._last_update -= 30
+            panel._tick()
+            panel._tick()
+            self.assertEqual(panel.log.toPlainText().count('30 秒'), 1)
+        self.page._onWhisperInstallFinished('interrupted')
+        self.assertFalse(self.page.whisper_panel.timer.isActive())
+        self.assertIn('interrupted', self.page.whisper_panel.log.toPlainText())
+        self.page.whisper_install_button.click()
+        self.assertNotIn('interrupted', self.page.whisper_panel.log.toPlainText())
+        self.assertEqual(self.page.whisper_panel.amount.text(), '—')
+
+    def test_model_proxy_save_check_and_install_lock(self) -> None:
+        self.page.model_proxy_mode.setCurrentIndex(1)
+        self.page.model_proxy_input.setText('127.0.0.1:1099')
+        self.async_task.side_effect = self._runAsync
+        with patch('views.setting_page.checkModelNetwork', return_value='PyPI OK'):
+            self.page.model_proxy_test.click()
+        self.assertEqual(self.page.model_proxy_status.text(), 'PyPI OK')
+        self.assertEqual(
+            _configToJsonObject()['model_download_proxy'], 'socks5h://127.0.0.1:1099'
+        )
+        self.async_task.side_effect = None
+        self.page.whisper_install_button.click()
+        self.assertFalse(self.page.model_proxy_mode.isEnabled())
+        self.page._onWhisperInstallFinished('test')
+        self.assertTrue(self.page.model_proxy_mode.isEnabled())
+        self.page.model_proxy_mode.setCurrentIndex(0)
+        self.assertEqual(cfg.model_download_proxy, '')
+        self.assertFalse(self.page.model_proxy_input.isEnabled())
 
     def test_onnx_runtime_section_is_independent(self) -> None:
         self.assertIn(self.page.onnx_runtime_section, self.page._sections)
@@ -906,6 +966,23 @@ class SettingPageTests(unittest.TestCase):
         self.assertTrue(self.page.eq_edit.isVisible())
         self.assertTrue(self.page.eq_reset_btn.isVisible())
         self.assertFalse(self._card('setting_page.enable_reverb').isVisible())
+
+    def test_collapsed_settings_hide_controls_until_expanded_or_found(self) -> None:
+        section = self.page.app_section
+        card = self._card('setting_page.language')
+        self.assertFalse(card.isVisible())
+        self.assertFalse(self.page.eq_edit.isVisible())
+        section.toggle()
+        QTest.qWait(410)
+        self.assertTrue(card.isVisible())
+        self.assertGreater(section.getContentHeight(), 0)
+        section.toggle()
+        QTest.qWait(410)
+        self.assertFalse(card.isVisible())
+        self.page.search_input.setText('语言')
+        self.assertTrue(card.isVisible())
+        self.page.search_input.clear()
+        self.assertFalse(card.isVisible())
 
     def test_collapsed_equalizer_ignores_spectrum_data(self) -> None:
         editor = self.page.eq_edit

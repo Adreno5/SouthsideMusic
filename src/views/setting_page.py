@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from typing import TYPE_CHECKING, Callable, cast, override
 
 import shiboken6
@@ -24,6 +25,7 @@ from PySide6.QtGui import (
     QPaintEvent,
     QPainter,
     QPen,
+    QPixmap,
     QResizeEvent,
     Qt,
 )
@@ -31,10 +33,11 @@ from PySide6.QtWidgets import (
     QAbstractScrollArea,
     QFormLayout,
     QFrame,
-    QGraphicsDropShadowEffect,
     QHBoxLayout,
     QLabel,
     QLayout,
+    QPlainTextEdit,
+    QProgressBar,
     QSizePolicy,
     QSlider,
     QSpacerItem,
@@ -49,7 +52,6 @@ from qfluentwidgets import (
     InfoBar,
     LineEdit,
     PasswordLineEdit,
-    ProgressBar,
     PushButton,
     SearchLineEdit,
     Slider,
@@ -70,7 +72,7 @@ from core.beat_this import (
     isBeatThisReady,
 )
 from core.config import cfg, decryptSecret, encryptSecret, scheduleConfigSave
-from core.downloader import asyncTask
+from core.downloader import DownloadDetail, asyncTask
 from core.i18n import (
     Language,
     bindText,
@@ -83,6 +85,7 @@ from core.i18n import (
 from core.icons import bindIcon
 from core.llm import LLM
 from core.models import CurveInfo
+from core.model_proxy import checkModelNetwork, proxyAddress
 from core.onnx_runtime import (
     OnnxRuntimeHardware,
     getOnnxRuntimeHardware,
@@ -214,14 +217,16 @@ class SectionContainer(QWidget):
 
     def refreshContentHeight(self) -> None:
         self._refreshExpandButton()
+        if not self._expanded and not self._searching:
+            self.content_widget.hide()
+            self.content_view.setFixedHeight(0)
+            return
         self.content_layout.invalidate()
         self.content_layout.activate()
-        self.content_widget.adjustSize()
         self._content_height = self._contentHeightHint()
-        self.content_view.setFixedHeight(
-            self._content_height if self._expanded or self._searching else 0
-        )
+        self.content_view.setFixedHeight(self._content_height)
         self._syncContentGeometry()
+        self.content_widget.show()
         self.updateGeometry()
 
     def setSearching(self, searching: bool) -> None:
@@ -234,16 +239,11 @@ class SectionContainer(QWidget):
             else Qt.CursorShape.PointingHandCursor
         )
         self.overlay.hide()
-        self.refreshContentHeight()
 
     def collapseNow(self) -> None:
         self._expanded = False
-        self._refreshExpandButton()
         self._content_offset = 0
-        self.content_view.setFixedHeight(0)
-        self.overlay.setGeometry(self.content_view.rect())
-        self.overlay.hide()
-        self._syncContentGeometry()
+        self.refreshContentHeight()
 
     def isExpanded(self) -> bool:
         return self._expanded
@@ -289,6 +289,7 @@ class SectionContainer(QWidget):
         self._offset_from = self._content_offset
         self._offset_to = 0 if expanded else -self._height_from
         self._syncContentGeometry()
+        self.content_widget.show()
         self.overlay.setGeometry(self.content_view.rect())
         self.overlay.hide()
 
@@ -320,6 +321,8 @@ class SectionContainer(QWidget):
         if self._expanded:
             self.content_view.setFixedHeight(self._content_height)
             self.overlay.hide()
+        else:
+            self.content_widget.hide()
 
     def getContentHeight(self) -> int:
         return self.content_view.height()
@@ -513,6 +516,189 @@ class FontGrid(QAbstractScrollArea):
         painter.end()
 
 
+class ModelInstallPanel(QWidget):
+    detailReceived = Signal(object)
+
+    def __init__(self, status: QLabel) -> None:
+        super().__init__()
+        self.status = status
+        self.status.setTextFormat(Qt.TextFormat.PlainText)
+        self.status.setStyleSheet('font-weight: 600;')
+        self.elapsed = QLabel()
+        self.elapsed.hide()
+        self.timer = QTimer(self)
+        self.timer.setInterval(1000)
+        self.timer.timeout.connect(self._tick)
+        self.bar = QProgressBar()
+        self.bar.setRange(0, 1000)
+        self.bar.setTextVisible(False)
+        self.bar.setFixedHeight(16)
+        self.bar.setValue(0)
+        self.bar.hide()
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(10)
+        progress_row = QHBoxLayout()
+        progress_row.setSpacing(12)
+        progress_row.addWidget(self.bar, 1)
+        progress_row.addWidget(self.elapsed)
+        layout.addLayout(progress_row)
+        stats = QHBoxLayout()
+        self.amount = QLabel()
+        self.speed = QLabel()
+        self.eta = QLabel()
+        for key, label, stretch in (
+            ('file', self.amount, 6),
+            ('speed', self.speed, 3),
+            ('eta', self.eta, 3),
+        ):
+            column = QVBoxLayout()
+            column.setSpacing(3)
+            caption = QLabel()
+            bindText(caption, 'setting_page.transfer_' + key)
+            caption.setWordWrap(True)
+            caption.setStyleSheet('font-size: 12px;')
+            label.setStyleSheet('font-size: 15px; font-weight: 600;')
+            label.setWordWrap(True)
+            column.addWidget(caption)
+            column.addWidget(label)
+            stats.addLayout(column, stretch)
+        layout.addLayout(stats)
+        self.log = QPlainTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setMaximumBlockCount(400)
+        self.log.setFixedHeight(124)
+        layout.addWidget(self.log)
+        self.detailReceived.connect(self._detail, Qt.ConnectionType.QueuedConnection)
+        self._running = False
+        self._failed = False
+        self.hide()
+
+    def _tick(self) -> None:
+        now = time.monotonic()
+        seconds = int(now - self._start_time)
+        setBoundText(
+            self.elapsed,
+            'setting_page.transfer_elapsed',
+            duration=f'{seconds // 60:02}:{seconds % 60:02}',
+        )
+        if now - self._last_update >= 30 and not self._warned:
+            self._warned = True
+            self._append(tr('setting_page.install_silent'))
+        if self._filename and now - self._last_update > 5:
+            self.speed.setText('—')
+            self.eta.setText('—')
+
+    def updateTheme(self) -> None:
+        dark = theme.isDark()
+        color = (
+            ('#ff99a4' if dark else '#c42b1c')
+            if self._failed
+            else theme.getSystemThemeColor().name()
+        )
+        track = 'rgba(255,255,255,40)' if dark else 'rgba(0,0,0,28)'
+        self.bar.setStyleSheet(
+            f'QProgressBar {{background: {track}; border: none; border-radius: 8px;}}'
+            f'QProgressBar::chunk {{background: {color}; border-radius: 8px;}}'
+        )
+        self.log.setStyleSheet(
+            f'background: rgba(0,0,0,{55 if dark else 10}); color: {"#eeeeee" if dark else "#303030"};'
+            f'border: 1px solid {track}; border-radius: 8px; padding: 6px; font-size: 13px;'
+        )
+
+    def start(self) -> None:
+        self._running = True
+        self._failed = False
+        self._stage = ''
+        self._filename = ''
+        self._received = 0
+        self._start_time = time.monotonic()
+        self._warned = False
+        self._last_update = self._start_time
+        self._tick()
+        self.timer.start()
+        self.elapsed.show()
+        self.status.setStyleSheet('font-size: 17px; font-weight: 600;')
+        self.amount.setText('—')
+        self.speed.setText('—')
+        self.eta.setText('—')
+        self.log.clear()
+        self.bar.setValue(0)
+        self.updateTheme()
+        self.bar.show()
+        self.show()
+        self._append(self.status.text())
+
+    def stage(self, fraction: float) -> None:
+        self._last_update = time.monotonic()
+        self._warned = False
+        self.bar.setValue(round(fraction * 1000))
+        text = self.status.text().rsplit(' · ', 1)[0]
+        if self._stage != text:
+            self._stage = text
+            self._append(text)
+
+    def finish(self, error: str) -> None:
+        self._running = False
+        self.timer.stop()
+        self._tick()
+        self.status.setStyleSheet('font-weight: 600;')
+        self._failed = bool(error)
+        if not error:
+            self.bar.setValue(1000)
+        self.speed.setText('—')
+        self.eta.setText('—')
+        self.updateTheme()
+        self._append(tr(error) if error else self.status.text())
+
+    def report(self, detail: DownloadDetail) -> None:
+        if shiboken6.isValid(self):
+            self.detailReceived.emit(detail)
+
+    def _append(self, line: str) -> None:
+        self.log.appendPlainText(time.strftime('%H:%M:%S  ') + line)
+
+    @staticmethod
+    def _size(value: float) -> str:
+        for unit in ('B', 'KB', 'MB', 'GB'):
+            if value < 1000 or unit == 'GB':
+                return f'{value:.1f} {unit}' if unit != 'B' else f'{value:.0f} B'
+            value /= 1000
+        return '—'
+
+    def _detail(self, detail: DownloadDetail) -> None:
+        if not self._running:
+            return
+        self._last_update = time.monotonic()
+        self._warned = False
+        received, total = detail.received, detail.total
+        if received is None:
+            self._append(detail.text)
+            self.speed.setText('—')
+            self.eta.setText('—')
+            return
+        now = self._last_update
+        if self._filename != detail.text or received < self._received:
+            self._filename = detail.text
+            self._started = now
+            self._base = received
+            self._append(tr('setting_page.transfer_start', filename=detail.text))
+            self.speed.setText('—')
+            self.eta.setText('—')
+        self._received = received
+        amount = self._size(received)
+        if total:
+            amount += f' / {self._size(total)}  ·  {received / total:.1%}'
+        self.amount.setText(amount)
+        elapsed = now - self._started
+        if elapsed >= 0.2 and received > self._base:
+            speed = (received - self._base) / elapsed
+            self.speed.setText(self._size(speed) + '/s')
+            if total:
+                seconds = max(0, round((total - received) / speed))
+                self.eta.setText(f'{seconds // 60:02}:{seconds % 60:02}')
+
+
 class SettingPage(QWidget):
     whisperInstallProgress = Signal(str, float)
     whisperInstallFinished = Signal(str)
@@ -551,16 +737,15 @@ class SettingPage(QWidget):
         self.lyrics_physics_boxes: list[CardWidget] = []
         self.lyrics_scrolling_boxes: list[CardWidget] = []
 
+        self._search_shadow = QLabel(self)
+        self._search_shadow.setAttribute(
+            Qt.WidgetAttribute.WA_TransparentForMouseEvents
+        )
         self.search_input = SearchLineEdit(self)
         self.search_input.setObjectName('SettingSearchInput')
         self.search_input.setPlaceholderText(tr('setting_page.search_placeholder'))
         self.search_input.setAccessibleName(tr('setting_page.search_placeholder'))
         self.search_input.setFixedHeight(44)
-        shadow = QGraphicsDropShadowEffect(self.search_input)
-        shadow.setBlurRadius(24)
-        shadow.setOffset(0, 4)
-        shadow.setColor(QColor(0, 0, 0, 65))
-        self.search_input.setGraphicsEffect(shadow)
 
         self.options_layout = QVBoxLayout()
         self.options_layout.setContentsMargins(24, 84, 24, 24)
@@ -630,6 +815,8 @@ class SettingPage(QWidget):
             f'QLabel {{ color: {"white" if theme.isDark() else "black"}; }}'
         )
         setTransparentBackground(self)
+        for panel in self.findChildren(ModelInstallPanel):
+            panel.updateTheme()
         for separator in self._separators:
             separator.update()
         for label in self._subtitle_labels:
@@ -648,9 +835,24 @@ class SettingPage(QWidget):
         super().resizeEvent(event)
         width = min(680, max(0, self.width() - 64))
         self.search_input.setGeometry((self.width() - width) // 2, 16, width, 44)
+        rect = self.search_input.geometry().translated(0, 4)
+        self._search_shadow.setGeometry(rect.adjusted(-20, -20, 20, 20))
+        if self._search_shadow.pixmap().size() != self._search_shadow.size():
+            shadow = QPixmap(self._search_shadow.size())
+            shadow.fill(Qt.GlobalColor.transparent)
+            with QPainter(shadow) as painter:
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+                painter.setPen(Qt.PenStyle.NoPen)
+                for i in range(20):
+                    painter.setBrush(QColor(0, 0, 0, 1 + i // 6))
+                    painter.drawRoundedRect(
+                        shadow.rect().adjusted(i, i, -i, -i), 42 - i, 42 - i
+                    )
+            self._search_shadow.setPixmap(shadow)
 
     def updateLanguage(self) -> None:
         refreshBoundTexts()
+        self.model_proxy_mode.setItemText(0, tr('setting_page.proxy_auto'))
         self._refreshLanguageBox()
         self._refreshPlayMethodBox()
         self._refreshConnectionStatus()
@@ -731,6 +933,7 @@ class SettingPage(QWidget):
         )
         if lw:
             lw.subtitle('Setting up ONNX runtime options...')
+        self._addModelProxySection()
         self._addOnnxRuntimeSection()
         self._addWhisperSection()
         if lw:
@@ -913,9 +1116,8 @@ class SettingPage(QWidget):
         self.device_selector.addItems([
             f'{obj.index + 1}. {obj.display_name}' for obj in getAudioDevices()
         ])
-        self.device_selector.setCurrentIndex(self._player._device_id)
-        self.device_selector.currentIndexChanged.connect(self.deviceChanged)
         self.device_selector.setCurrentIndex(cfg.output_device_index)
+        self.device_selector.currentIndexChanged.connect(self.deviceChanged)
         self.addSetting(
             'setting_page.output_device',
             'setting_page.the_device_to_output_audio',
@@ -1458,6 +1660,123 @@ class SettingPage(QWidget):
             advanced=True,
         )
 
+    def _addModelProxySection(self) -> None:
+        self.model_proxy_section = self.addSection(
+            'setting_page.model_proxy', 'setting_page.model_proxy_description'
+        )
+        card = self._createTransparentCard()
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(16, 12, 16, 12)
+        controls = QHBoxLayout()
+        self.model_proxy_mode = ComboBox()
+        self.model_proxy_mode.addItems([
+            tr('setting_page.proxy_auto'),
+            'Shadowsocks · SOCKS5',
+            'HTTP',
+        ])
+        saved = cfg.model_download_proxy
+        self.model_proxy_mode.setCurrentIndex(
+            0 if not saved else 2 if saved.startswith('http://') else 1
+        )
+        self.model_proxy_input = LineEdit()
+        self.model_proxy_input.setPlaceholderText('127.0.0.1:1080')
+        self.model_proxy_input.setText(
+            saved.partition('://')[2] if saved else '127.0.0.1:1080'
+        )
+        self.model_proxy_test = PushButton()
+        bindText(self.model_proxy_test, 'setting_page.proxy_test')
+        controls.addWidget(self.model_proxy_mode)
+        controls.addWidget(self.model_proxy_input, 1)
+        controls.addWidget(self.model_proxy_test)
+        layout.addLayout(controls)
+        self.model_proxy_status = QLabel()
+        self.model_proxy_status.setWordWrap(True)
+        self.model_proxy_status.setTextFormat(Qt.TextFormat.PlainText)
+        self.model_proxy_status.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        layout.addWidget(self.model_proxy_status)
+        self.addSeparateWidget(
+            card,
+            search_keys=(
+                'setting_page.model_proxy',
+                'setting_page.model_proxy_description',
+                'setting_page.proxy_test',
+            ),
+        )
+        self._testing_proxy = False
+        self.model_proxy_input.setEnabled(bool(saved))
+        bindText(
+            self.model_proxy_status,
+            'setting_page.proxy_manual_hint'
+            if saved
+            else 'setting_page.proxy_auto_hint',
+        )
+        self.model_proxy_mode.currentIndexChanged.connect(self._saveModelProxy)
+        self.model_proxy_input.editingFinished.connect(self._saveModelProxy)
+        self.model_proxy_test.clicked.connect(self._testModelProxy)
+
+    def _saveModelProxy(self) -> bool:
+        mode = self.model_proxy_mode.currentIndex()
+        self.model_proxy_input.setEnabled(bool(mode))
+        value = ''
+        if mode:
+            scheme = 'socks5h' if mode == 1 else 'http'
+            try:
+                value = proxyAddress(
+                    f'{scheme}://{self.model_proxy_input.text().strip()}'
+                )
+            except ValueError:
+                setBoundText(self.model_proxy_status, 'setting_page.proxy_invalid')
+                self.model_proxy_section.refreshContentHeight()
+                return False
+        if value != cfg.model_download_proxy:
+            cfg.model_download_proxy = value
+            scheduleConfigSave()
+        setBoundText(
+            self.model_proxy_status,
+            'setting_page.proxy_manual_hint'
+            if mode
+            else 'setting_page.proxy_auto_hint',
+        )
+        self.model_proxy_section.refreshContentHeight()
+        return True
+
+    def _refreshModelProxyControls(self) -> None:
+        enabled = not (
+            self._testing_proxy
+            or self._onnx_runtime_installing
+            or self._beat_installing
+            or self._whisper_installing
+        )
+        self.model_proxy_mode.setEnabled(enabled)
+        self.model_proxy_input.setEnabled(
+            enabled and bool(self.model_proxy_mode.currentIndex())
+        )
+        self.model_proxy_test.setEnabled(enabled)
+
+    def _testModelProxy(self) -> None:
+        if not self._saveModelProxy():
+            return
+        self._testing_proxy = True
+        self._refreshModelProxyControls()
+        setBoundText(self.model_proxy_status, 'setting_page.proxy_testing')
+        result = ''
+
+        def check() -> None:
+            nonlocal result
+            result = checkModelNetwork()
+
+        def display() -> None:
+            self._testing_proxy = False
+            self._refreshModelProxyControls()
+            setBoundText(
+                self.model_proxy_status, 'setting_page.proxy_result', result=result
+            )
+            self.model_proxy_section.refreshContentHeight()
+
+        asyncTask(check, (), self, display)
+
     def _addOnnxRuntimeSection(self) -> None:
         self._onnx_runtime_installing = False
         self._onnx_runtime_install_error = ''
@@ -1486,13 +1805,10 @@ class SettingPage(QWidget):
         self._subtitle_labels.extend([
             self.onnx_runtime_hardware_label,
             self.onnx_runtime_runtime_label,
-            self.onnx_runtime_status_label,
         ])
-        self.onnx_runtime_progress_bar = ProgressBar(useAni=False)
-        self.onnx_runtime_progress_bar.setRange(0, 1000)
-        self.onnx_runtime_progress_bar.setValue(0)
-        self.onnx_runtime_progress_bar.hide()
-        layout.addWidget(self.onnx_runtime_progress_bar)
+        self.onnx_runtime_panel = ModelInstallPanel(self.onnx_runtime_status_label)
+        self.onnx_runtime_progress_bar = self.onnx_runtime_panel.bar
+        layout.addWidget(self.onnx_runtime_panel)
         self.onnx_runtime_install_button = PushButton()
         layout.addWidget(
             self.onnx_runtime_install_button, 0, Qt.AlignmentFlag.AlignRight
@@ -1565,7 +1881,9 @@ class SettingPage(QWidget):
             setBoundText(
                 self.onnx_runtime_status_label,
                 'setting_page.onnx_runtime_install_failed',
-                error=tr(self._onnx_runtime_install_error),
+                error=tr(self._onnx_runtime_install_error)
+                .strip()
+                .rpartition('\n')[2][:240],
             )
         elif ready:
             button_key = 'setting_page.onnx_runtime_installed'
@@ -1585,14 +1903,21 @@ class SettingPage(QWidget):
     def _installOnnxRuntime(self) -> None:
         if self._onnx_runtime_installing or isOnnxRuntimeReady():
             return
+        if self.model_proxy_mode.isEnabled() and not self._saveModelProxy():
+            InfoBar.warning(
+                title=tr('setting_page.model_proxy'),
+                content=tr('setting_page.proxy_invalid'),
+                parent=self,
+            )
+            return
         self._onnx_runtime_installing = True
+        self._refreshModelProxyControls()
         self._onnx_runtime_install_error = ''
-        self.onnx_runtime_progress_bar.setValue(0)
-        self.onnx_runtime_progress_bar.show()
         setBoundText(
             self.onnx_runtime_status_label,
             'setting_page.onnx_runtime_installing',
         )
+        self.onnx_runtime_panel.start()
         self._refreshOnnxRuntimeState()
 
         def _progress(message: str, fraction: float) -> None:
@@ -1602,7 +1927,7 @@ class SettingPage(QWidget):
         def _install() -> None:
             error = ''
             try:
-                installOnnxRuntime(_progress)
+                installOnnxRuntime(_progress, self.onnx_runtime_panel.report)
             except Exception as e:
                 self._logger.exception(e)
                 error = str(e) or type(e).__name__
@@ -1615,8 +1940,8 @@ class SettingPage(QWidget):
         if not self._onnx_runtime_installing:
             return
         fraction = max(0.0, min(1.0, fraction))
-        self.onnx_runtime_progress_bar.setValue(round(fraction * 1000))
         key = {
+            'Waiting for another installation': 'setting_page.install_waiting',
             'Downloading runtime installer': 'setting_page.onnx_runtime_progress_download',
             'Installing ONNX Runtime and ONNX ASR': 'setting_page.onnx_runtime_progress_install',
             'Checking ONNX Runtime': 'setting_page.onnx_runtime_progress_check',
@@ -1627,13 +1952,16 @@ class SettingPage(QWidget):
             key = 'setting_page.onnx_runtime_progress'
             values['message'] = message
         setBoundText(self.onnx_runtime_status_label, key, **values)
+        self.onnx_runtime_panel.stage(fraction)
         self.onnx_runtime_section.refreshContentHeight()
 
     def _onOnnxRuntimeInstallFinished(self, error: str) -> None:
         self._onnx_runtime_installing = False
+        self._refreshModelProxyControls()
         self._onnx_runtime_install_error = error
         if error:
             self._refreshOnnxRuntimeState()
+            self.onnx_runtime_panel.finish(self._onnx_runtime_install_error)
             return
         result: dict[str, bool] = {}
 
@@ -1643,12 +1971,12 @@ class SettingPage(QWidget):
         def _apply() -> None:
             if result.get('ready', False):
                 self._onnx_runtime_ready = True
-                self.onnx_runtime_progress_bar.setValue(1000)
             else:
                 self._onnx_runtime_install_error = (
                     'setting_page.onnx_runtime_install_incomplete'
                 )
             self._refreshOnnxRuntimeState()
+            self.onnx_runtime_panel.finish(self._onnx_runtime_install_error)
             self._loadBeatThisSetup()
 
         asyncTask(_check, (), self, _apply)
@@ -1703,13 +2031,10 @@ class SettingPage(QWidget):
             self.whisper_hardware_label,
             self.whisper_runtime_label,
             self.whisper_model_info,
-            self.whisper_status_label,
         ])
-        self.whisper_progress_bar = ProgressBar(useAni=False)
-        self.whisper_progress_bar.setRange(0, 1000)
-        self.whisper_progress_bar.setValue(0)
-        self.whisper_progress_bar.hide()
-        layout.addWidget(self.whisper_progress_bar)
+        self.whisper_panel = ModelInstallPanel(self.whisper_status_label)
+        self.whisper_progress_bar = self.whisper_panel.bar
+        layout.addWidget(self.whisper_panel)
         self.whisper_install_button = PushButton()
         layout.addWidget(self.whisper_install_button, 0, Qt.AlignmentFlag.AlignRight)
         self.addSeparateWidget(
@@ -1849,7 +2174,7 @@ class SettingPage(QWidget):
             setBoundText(
                 self.whisper_status_label,
                 'setting_page.whisper_install_failed',
-                error=tr(self._whisper_install_error),
+                error=tr(self._whisper_install_error).strip().rpartition('\n')[2][:240],
             )
         elif ready:
             button_key = 'setting_page.whisper_installed'
@@ -1878,6 +2203,7 @@ class SettingPage(QWidget):
             model.name, False
         )
         self._whisper_install_error = ''
+        self.whisper_panel.hide()
         self.whisper_progress_bar.hide()
         self._refreshWhisperState()
         scheduleConfigSave()
@@ -1890,11 +2216,18 @@ class SettingPage(QWidget):
         ):
             return
         model_name = model.name
+        if self.model_proxy_mode.isEnabled() and not self._saveModelProxy():
+            InfoBar.warning(
+                title=tr('setting_page.model_proxy'),
+                content=tr('setting_page.proxy_invalid'),
+                parent=self,
+            )
+            return
         self._whisper_installing = True
+        self._refreshModelProxyControls()
         self._whisper_install_error = ''
-        self.whisper_progress_bar.setValue(0)
-        self.whisper_progress_bar.show()
         setBoundText(self.whisper_status_label, 'setting_page.whisper_installing')
+        self.whisper_panel.start()
         self._refreshWhisperState()
 
         def _progress(message: str, fraction: float) -> None:
@@ -1904,7 +2237,7 @@ class SettingPage(QWidget):
         def _install() -> None:
             error = ''
             try:
-                installWhisper(model_name, _progress)
+                installWhisper(model_name, _progress, self.whisper_panel.report)
             except Exception as e:
                 self._logger.exception(e)
                 error = str(e) or type(e).__name__
@@ -1917,8 +2250,8 @@ class SettingPage(QWidget):
         if not self._whisper_installing:
             return
         fraction = max(0.0, min(1.0, fraction))
-        self.whisper_progress_bar.setValue(round(fraction * 1000))
         key = {
+            'Waiting for another installation': 'setting_page.install_waiting',
             'Downloading runtime installer': 'setting_page.whisper_progress_runtime_download',
             'Installing ONNX Runtime and Whisper dependencies': 'setting_page.whisper_progress_dependencies',
             'Installing ONNX Runtime and ONNX ASR': 'setting_page.whisper_progress_dependencies',
@@ -1943,13 +2276,16 @@ class SettingPage(QWidget):
             key = 'setting_page.whisper_progress'
             values['message'] = message
         setBoundText(self.whisper_status_label, key, **values)
+        self.whisper_panel.stage(fraction)
         self.whisper_section.refreshContentHeight()
 
     def _onWhisperInstallFinished(self, error: str) -> None:
         self._whisper_installing = False
+        self._refreshModelProxyControls()
         self._whisper_install_error = error
         if error:
             self._refreshWhisperState()
+            self.whisper_panel.finish(self._whisper_install_error)
             return
         model = getWhisperModel(cfg.whisper_model)
         result: dict[str, bool] = {}
@@ -1962,11 +2298,11 @@ class SettingPage(QWidget):
                 if self._whisper_ready is None:
                     self._whisper_ready = {}
                 self._whisper_ready[model.name] = True
-                self.whisper_progress_bar.setValue(1000)
                 self._refreshWhisperModels()
             else:
                 self._whisper_install_error = 'setting_page.whisper_install_incomplete'
             self._refreshWhisperState()
+            self.whisper_panel.finish(self._whisper_install_error)
 
         asyncTask(_check, (), self, _apply)
 
@@ -2024,13 +2360,10 @@ class SettingPage(QWidget):
             self.beat_this_hardware_label,
             self.beat_this_runtime_label,
             self.beat_this_model_info,
-            self.beat_this_status_label,
         ])
-        self.beat_this_progress_bar = ProgressBar(useAni=False)
-        self.beat_this_progress_bar.setRange(0, 1000)
-        self.beat_this_progress_bar.setValue(0)
-        self.beat_this_progress_bar.hide()
-        layout.addWidget(self.beat_this_progress_bar)
+        self.beat_this_panel = ModelInstallPanel(self.beat_this_status_label)
+        self.beat_this_progress_bar = self.beat_this_panel.bar
+        layout.addWidget(self.beat_this_panel)
         self.beat_this_install_button = PushButton()
         layout.addWidget(self.beat_this_install_button, 0, Qt.AlignmentFlag.AlignRight)
         self.addSeparateWidget(
@@ -2178,7 +2511,7 @@ class SettingPage(QWidget):
             setBoundText(
                 self.beat_this_status_label,
                 'setting_page.beat_this_install_failed',
-                error=tr(self._beat_install_error),
+                error=tr(self._beat_install_error).strip().rpartition('\n')[2][:240],
             )
         elif ready:
             button_key = 'setting_page.beat_this_installed'
@@ -2284,6 +2617,7 @@ class SettingPage(QWidget):
     def _onBeatThisModelChanged(self, _index: int) -> None:
         cfg.beat_this_model = str(self.beat_this_model_box.currentData())
         self._beat_install_error = ''
+        self.beat_this_panel.hide()
         self.beat_this_progress_bar.hide()
         self._refreshBeatThisState()
         scheduleConfigSave()
@@ -2295,11 +2629,18 @@ class SettingPage(QWidget):
         if self._beat_installing or (self._beat_ready or {}).get(model.name, False):
             return
         model_name = model.name
+        if self.model_proxy_mode.isEnabled() and not self._saveModelProxy():
+            InfoBar.warning(
+                title=tr('setting_page.model_proxy'),
+                content=tr('setting_page.proxy_invalid'),
+                parent=self,
+            )
+            return
         self._beat_installing = True
+        self._refreshModelProxyControls()
         self._beat_install_error = ''
-        self.beat_this_progress_bar.setValue(0)
-        self.beat_this_progress_bar.show()
         setBoundText(self.beat_this_status_label, 'setting_page.beat_this_installing')
+        self.beat_this_panel.start()
         self._refreshBeatThisState()
 
         def _progress(message: str, fraction: float) -> None:
@@ -2309,7 +2650,7 @@ class SettingPage(QWidget):
         def _install() -> None:
             error = ''
             try:
-                installBeatThis(model_name, _progress)
+                installBeatThis(model_name, _progress, self.beat_this_panel.report)
             except Exception as e:
                 self._logger.exception(e)
                 error = str(e) or type(e).__name__
@@ -2322,8 +2663,8 @@ class SettingPage(QWidget):
         if not self._beat_installing:
             return
         fraction = max(0.0, min(1.0, fraction))
-        self.beat_this_progress_bar.setValue(round(fraction * 1000))
         key = {
+            'Waiting for another installation': 'setting_page.install_waiting',
             'Downloading runtime installer': 'setting_page.onnx_runtime_progress_download',
             'Installing ONNX Runtime and ONNX ASR': 'setting_page.onnx_runtime_progress_install',
             'Checking ONNX Runtime': 'setting_page.onnx_runtime_progress_check',
@@ -2337,13 +2678,16 @@ class SettingPage(QWidget):
             key = 'setting_page.beat_this_progress'
             values['message'] = message
         setBoundText(self.beat_this_status_label, key, **values)
+        self.beat_this_panel.stage(fraction)
         self.beat_section.refreshContentHeight()
 
     def _onBeatThisInstallFinished(self, error: str) -> None:
         self._beat_installing = False
+        self._refreshModelProxyControls()
         self._beat_install_error = error
         if error:
             self._refreshBeatThisState()
+            self.beat_this_panel.finish(self._beat_install_error)
             return
         model = getBeatThisModel(cfg.beat_this_model)
         result: dict[str, bool] = {}
@@ -2356,12 +2700,12 @@ class SettingPage(QWidget):
                 if self._beat_ready is None:
                     self._beat_ready = {}
                 self._beat_ready[model.name] = True
-                self.beat_this_progress_bar.setValue(1000)
                 self._refreshBeatThisModels()
             else:
                 self._beat_install_error = 'setting_page.beat_this_install_incomplete'
             self._refreshOnnxRuntimeState()
             self._refreshBeatThisState()
+            self.beat_this_panel.finish(self._beat_install_error)
             if self.ctx.playing_manager is not None:
                 self.ctx.playing_manager.updateBeatThis()
 
@@ -2624,8 +2968,6 @@ class SettingPage(QWidget):
 
     def reloadAllLayouts(self) -> None:
         for section in self._sections:
-            section.content_layout.invalidate()
-            section.content_layout.activate()
             section.refreshContentHeight()
         self.options_layout.invalidate()
         self.options_layout.activate()

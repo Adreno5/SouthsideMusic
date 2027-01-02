@@ -550,6 +550,25 @@ class WhisperLyricsTests(unittest.TestCase):
         )
         self.assertFalse(whisper._runtimeReady())
 
+    def test_download_details_include_bytes_and_verified_file(self) -> None:
+        destination = Path(self.temp.name) / 'model.bin'
+        response = MagicMock()
+        response.__enter__.return_value = response
+        response.headers = {}
+        response.iter_content.return_value = [b'abc', b'def']
+        details: list[whisper.DownloadDetail] = []
+        with patch.object(whisper.requests, 'get', return_value=response):
+            whisper._downloadFile(
+                'https://example.com/model.bin',
+                destination,
+                sha256=whisper.hashlib.sha256(b'abcdef').hexdigest(),
+                size=6,
+                detail=details.append,
+            )
+        self.assertEqual(details[0], whisper.DownloadDetail('model.bin', 0, 6))
+        self.assertIn(whisper.DownloadDetail('model.bin', 6, 6), details)
+        self.assertIn('SHA256', details[-1].text)
+
     def test_partial_download_is_rejected(self) -> None:
         destination = Path(self.temp.name) / 'model.bin'
         response = unittest.mock.MagicMock()

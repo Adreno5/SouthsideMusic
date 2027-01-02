@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, cast, override
 from weakref import WeakValueDictionary
 
+import numpy as np
 from pydub import AudioSegment
 from pydub.exceptions import CouldntDecodeError
 from pydub.utils import audioop, db_to_float, fsdecode, get_prober_name
@@ -260,7 +261,7 @@ class PatchedAudioSegment(AudioSegment):
 class FileAudioSegment(PatchedAudioSegment):
     def __init__(
         self,
-        storage: PcmFile,
+        storage: PcmFile | PcmBuffer,
         frames: int,
         sample_width: int,
         frame_rate: int,
@@ -268,7 +269,7 @@ class FileAudioSegment(PatchedAudioSegment):
     ) -> None:
         self.storage = storage
         self.frames = frames
-        self.prepared_pcm: PcmBuffer | None = None
+        self.prepared_pcm = storage if isinstance(storage, PcmBuffer) else None
         super().__init__(
             data=b'',
             sample_width=sample_width,
@@ -292,6 +293,10 @@ class FileAudioSegment(PatchedAudioSegment):
     def readPcm(self, start: int, stop: int) -> bytes:
         start = max(0, min(start, self.frames))
         stop = max(start, min(stop, self.frames))
+        if isinstance(self.storage, PcmBuffer):
+            samples = self.storage[start:stop]
+            peak = np.nextafter(1.0, 0.0, dtype=np.float32)
+            return (np.clip(samples, -1.0, peak) * 2**31).astype('<i4').tobytes()
         return self.storage.read(
             start * self.frame_width, (stop - start) * self.frame_width
         )

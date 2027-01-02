@@ -400,9 +400,6 @@ class PerformanceOverlay(QWidget):
             process = getattr(getattr(owner, attribute, None), '_process', None)
             if process is not None and process.pid is not None:
                 pids[name] = process.pid
-        for process in tuple(self.ctx.playing_manager._stream_processes):
-            if process.poll() is None:
-                pids[f'ffmpeg stream {process.pid}'] = process.pid
         pids.update(lyricVideoExportDebugProcessPids())
         return pids
 

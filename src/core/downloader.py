@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 import hashlib
 import io
 import logging
@@ -124,10 +125,12 @@ def _download(
     data: dict | None = None,
     timeout: float | tuple[float, float] = 30,
     start_byte: int = 0,
+    proxies: dict[str, str] | None = None,
 ) -> int:
+    options = {'proxies': proxies} if proxies else {}
     headers = {'Accept-Encoding': 'identity', **(headers or {})}
     with requests.get(
-        url, headers=headers, data=data, stream=True, timeout=timeout
+        url, headers=headers, data=data, stream=True, timeout=timeout, **options
     ) as response:
         response.raise_for_status()
         total = int(response.headers.get('content-length', 0))
@@ -161,7 +164,12 @@ def _download(
         end = min(start + chunk_size, total) - 1
         request_headers = {**headers, 'Range': f'bytes={start}-{end}'}
         with requests.get(
-            url, headers=request_headers, data=data, stream=True, timeout=timeout
+            url,
+            headers=request_headers,
+            data=data,
+            stream=True,
+            timeout=timeout,
+            **options,
         ) as part:
             part.raise_for_status()
             if (
@@ -191,7 +199,7 @@ def _download(
         output.seek(0)
         output.truncate()
         with requests.get(
-            url, headers=headers, data=data, stream=True, timeout=timeout
+            url, headers=headers, data=data, stream=True, timeout=timeout, **options
         ) as response:
             received, _ = _readResponse(response, output.write, progress)
             if received != total:
@@ -228,12 +236,50 @@ def downloadBytes(
         return output.getvalue()
 
 
+@dataclass(frozen=True)
+class DownloadDetail:
+    text: str
+    received: int | None = None
+    total: int = 0
+
+
+DetailCallback = Callable[[DownloadDetail], None]
+
+
+def fileProgress(
+    destination: Path,
+    progress: Callable[[float], None] | None,
+    size: int | None,
+    detail: DetailCallback | None,
+) -> Callable[[int, int], None] | None:
+    notify = _fractionProgress(progress)
+    if detail is None:
+        return notify
+    detail(DownloadDetail(destination.name, 0, size or 0))
+    next_update = 0.0
+
+    def report(received: int, total: int) -> None:
+        nonlocal next_update
+        total = size or total
+        if notify:
+            notify(received, total)
+        now = time.monotonic()
+        if now >= next_update or received == total:
+            detail(DownloadDetail(destination.name, received, total))
+            next_update = now + 0.25
+
+    return report
+
+
 def downloadFile(
     url: str,
     destination: Path,
     progress: Callable[[float], None] | None = None,
     sha256: str | None = None,
     size: int | None = None,
+    *,
+    detail: DetailCallback | None = None,
+    proxies: dict[str, str] | None = None,
 ) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
     output = tempfile.NamedTemporaryFile(
@@ -243,7 +289,11 @@ def downloadFile(
     try:
         with output:
             received = _download(
-                url, output, _fractionProgress(progress), timeout=(15, 60)
+                url,
+                output,
+                fileProgress(destination, progress, size, detail),
+                timeout=(15, 60),
+                proxies=proxies,
             )
             if not received or (size is not None and received != size):
                 raise ValueError(f'Incomplete download: {destination.name}')
@@ -252,6 +302,13 @@ def downloadFile(
                 if hashlib.file_digest(output, 'sha256').hexdigest() != sha256:
                     raise ValueError(f'SHA256 mismatch: {destination.name}')
         temporary.replace(destination)
+        if detail:
+            detail(
+                DownloadDetail(
+                    f'{destination.name}  ·  {received:,} B'
+                    + ('  ·  SHA256 ✓' if sha256 else '  ✓')
+                )
+            )
     finally:
         temporary.unlink(missing_ok=True)
 

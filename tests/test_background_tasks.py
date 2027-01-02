@@ -21,9 +21,10 @@ from PySide6.QtCore import (
     QObject,
     QThread,
     QTimer,
+    Qt,
 )
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QAbstractScrollArea, QApplication
 import shiboken6
 
 from core import models
@@ -33,6 +34,8 @@ from core.downloader import TaskManager, downloadBytes, throttledProgress
 from core.favorites import FavoritesManager
 from core.models import ArtistInfo, SongInfo, SongStorable
 from services.events import Events, EventBus, event_bus
+from services.services import EventsServices
+from views.list_widget import SSmoothScrollBar
 
 
 class BackgroundTaskTests(unittest.TestCase):
@@ -342,6 +345,58 @@ class BackgroundTaskTests(unittest.TestCase):
         finished.assert_called_once_with()
         self.assertEqual(manager.args, ())
         self.assertIsNot(manager.task, task)
+
+    def testRepaintKeepsDisplayCadenceAfterLateFirstFrame(self) -> None:
+        ctx = AppContext()
+        ctx.app = cast(QApplication, self._app)
+        bus = EventBus()
+        frames: list[int] = []
+        with (
+            patch('services.services.event_bus', bus),
+            patch('services.services.threading'),
+            patch('services.services.time.perf_counter_ns', return_value=0) as clock,
+        ):
+            service = EventsServices(ctx)
+            service.setParent(self.parent)
+            period = round(1_000_000_000 / service.refresh_rate)
+            bus.subscribe(Events.REPAINT, lambda _: frames.append(service.last_repaint))
+            clock.return_value = period + 800_000
+            service._tickRepaint()
+            bus.emit(Events.REPAINT_EVENT_INTERVAL, 1000 / service.refresh_rate)
+            clock.return_value = 2 * period + 100_000
+            service._tickRepaint()
+            bus.emit(Events.REPAINT_EVENT_INTERVAL, 200.0)
+            clock.return_value = 3 * period
+            service._tickRepaint()
+            self.assertEqual(frames, [period + 800_000, 2 * period + 100_000])
+
+    def testScrollBarAppliesLastAnimationStep(self) -> None:
+        area = QAbstractScrollArea()
+        self.addCleanup(shiboken6.delete, area)
+        area.verticalScrollBar().setRange(0, 500)
+        bus = EventBus()
+        with (
+            patch('views.list_widget.event_bus', bus),
+            patch('core.smooth.event_bus', bus),
+            patch('core.smooth.time.perf_counter_ns', return_value=0) as clock,
+        ):
+            bar = SSmoothScrollBar(Qt.Orientation.Vertical, area)
+            bar.duration = 100
+            bar.scrollValue(120)
+            clock.return_value = 50_000_000
+            bus.emit(Events.REPAINT, 1.0)
+            self.assertEqual(area.verticalScrollBar().value(), 60)
+            clock.return_value = 100_000_000
+            bus.emit(Events.REPAINT, 1.0)
+            self.assertEqual(area.verticalScrollBar().value(), 120)
+            bar.scrollValue(960)
+            clock.return_value = 150_000_000
+            bus.emit(Events.REPAINT, 1.0)
+            self.assertEqual(area.verticalScrollBar().value(), 500)
+            bar.scrollValue(-120)
+            clock.return_value = 200_000_000
+            bus.emit(Events.REPAINT, 1.0)
+            self.assertEqual(area.verticalScrollBar().value(), 440)
 
     def test_worker_event_is_dispatched_on_main_thread(self) -> None:
         bus = EventBus()

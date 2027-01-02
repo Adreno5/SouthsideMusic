@@ -116,6 +116,7 @@ class Config:
     beat_effect_wave_bounce: float = 0.2
     beat_effect_wave_stiffness: float = 1.0
 
+    model_download_proxy: str = ''
     whisper_enabled: bool = False
     whisper_model: str = 'auto'
     local_lyrics_enabled: bool = False
@@ -450,6 +451,8 @@ def _applyConfigJsonObject(data: dict[str, Any]) -> None:
         data.pop('language', None)
     if not isinstance(data.get('ui_font_family'), str):
         data['ui_font_family'] = ''
+    if not isinstance(data.get('model_download_proxy'), str):
+        data['model_download_proxy'] = ''
     for effect in ('beat_effect_bg_flash', 'beat_effect_wave'):
         enabled = f'{effect}_enabled'
         data[enabled] = bool(data.get(enabled, getattr(Config, enabled)))

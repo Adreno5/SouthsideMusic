@@ -593,8 +593,25 @@ class BeatThisTests(unittest.TestCase):
             self.assertTrue(client.warm(key))
             start.assert_not_called()
 
+    def test_shutdown_prevents_new_analysis(self) -> None:
+        client = beat_this._BeatWorkerClient()
+        key = ('runtime', 'frontend', 'model', 'cpu')
+        client.shutdown()
+        with patch.object(client, '_start') as start:
+            self.assertFalse(client.warm(key))
+            self.assertIsNone(client.analyze(key, 'song.wav', lambda: False, None))
+            start.assert_not_called()
+
+    def test_install_probe_has_a_timeout(self) -> None:
+        with patch.object(beat_this.subprocess, 'run') as run:
+            run.return_value.stdout = b'ok'
+            run.return_value.returncode = 0
+            self.assertEqual(beat_this._runWorker(['--probe']), 'ok')
+            self.assertEqual(run.call_args.kwargs['timeout'], 180)
+
     def test_install_downloads_files_and_writes_manifest(self) -> None:
         spec = self._spec('small0')
+        client = beat_this._BeatWorkerClient()
         events: list[tuple[str, float]] = []
         siblings = {
             beat_this.BEAT_THIS_FRONTEND_FILE: {'size': 5},
@@ -607,7 +624,10 @@ class BeatThisTests(unittest.TestCase):
             progress: Any = None,
             sha256: str | None = None,
             size: int | None = None,
+            detail: Any = None,
+            proxies: dict[str, str] | None = None,
         ) -> None:
+            self.assertEqual(detail, details.append)
             self.assertTrue(
                 url.endswith(beat_this.BEAT_THIS_FRONTEND_FILE) or spec.file in url
             )
@@ -616,6 +636,7 @@ class BeatThisTests(unittest.TestCase):
                 progress(1.0)
 
         with (
+            patch.object(beat_this, '_worker_client', client),
             patch.object(beat_this, 'BEAT_THIS_DATA_DIR', self.root),
             patch.object(beat_this, '_hfSiblings', return_value=('rev', siblings)),
             patch.object(beat_this, 'downloadFile', side_effect=fake_download),
@@ -630,8 +651,11 @@ class BeatThisTests(unittest.TestCase):
             patch.object(beat_this, 'shutil') as shutil_mock,
         ):
             shutil_mock.disk_usage.return_value = SimpleNamespace(free=1024**4)
+            details: list[Any] = []
             beat_this.installBeatThis(
-                'small0', lambda message, fraction: events.append((message, fraction))
+                'small0',
+                lambda message, fraction: events.append((message, fraction)),
+                details.append,
             )
             self.assertTrue(beat_this.isBeatThisModelReady('small0'))
             self.assertTrue(
@@ -644,6 +668,10 @@ class BeatThisTests(unittest.TestCase):
             self.assertEqual(manifest['model'], 'small0')
             self.assertEqual(manifest['files'][spec.file], 10)
             self.assertEqual(manifest['frontend'], 5)
+            key = ('runtime', 'frontend', 'small0', 'cpu')
+            with patch.object(client, '_start') as start:
+                self.assertTrue(client.warm(key))
+                start.assert_called_once_with(key)
 
 
 if __name__ == '__main__':

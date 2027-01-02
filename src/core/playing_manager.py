@@ -4,7 +4,6 @@ import base64
 import hashlib
 import logging
 import os
-import subprocess
 import tempfile
 import threading
 import time as timeLib
@@ -12,15 +11,17 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from math import ceil
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Literal, TypedDict
+from typing import TYPE_CHECKING, Callable, Literal
 
 import numpy as np
 import requests
 import sounddevice as sd
-from pydub.utils import get_prober_name
 from PySide6.QtCore import QObject, QSize, QTimer
 from PySide6.QtGui import QImage
 
+from core.audio.decoder import AudioDecodeError, decodeTrack
+from core.audio.decoder import PreparedAudioBuffer as DecodedTrack
+from core.audio.growing import GrowingReader
 from core.audio_decode import FileAudioSegment
 from core.audio_player import (
     AudioPlayer,
@@ -58,6 +59,7 @@ from core.models import (
     commitCacheFile,
     storeCacheFile,
 )
+from core.pcm_buffer import PcmBuffer
 from core.rediscovery import recordListening
 from core.weighted_random import AdvancedRandom
 from core.whisper_lyrics import (
@@ -75,12 +77,10 @@ if TYPE_CHECKING:
 PlayMode = Literal['Repeat one', 'Repeat list', 'Shuffle', 'Play in order']
 
 _AUDIO_HEADERS = {
+    'Accept-Encoding': 'identity',
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36 Edg/144.0.0.0',
     'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7',
 }
-_STREAM_CHANNELS = 2
-_STREAM_PLAY_MIN_SECONDS = 5.0
-_STREAM_ANALYSIS_SECONDS = 30
 # Keep the queued crossfade PCM out of the way while the user is seeking.
 _SEEK_CROSSFADE_DEBOUNCE_SECONDS = 1.0
 
@@ -120,7 +120,7 @@ class PlayingManager(QObject):
         self.next_song_selection: PlaySelection | None = None
         self.current_song_audio: AudioSegment_ | None = None
         self.current_song: SongStorable | None = None
-        self._request_br = 3200 * 1000
+        self._request_br = ctx.config.target_request_br if ctx is not None else 3200000
         self._next_song_buffer: PreparedAudioBuffer | None = None
         self._queued_selection: PlaySelection | None = None
         self._queued_boundary: tuple[int, int] | None = None
@@ -143,9 +143,8 @@ class PlayingManager(QObject):
         )
         self._crossfade_debounce_timer.timeout.connect(self._flushDeferredCrossfade)
         self._ft_worker = FreeThreadedJsonSender(logger=self._logger)
-        self._stream_processes: set[subprocess.Popen[bytes]] = set()
-        self._stream_process_lock = threading.Lock()
-        self._stream_analysis_tail: np.ndarray | None = None
+        self._stream_reader: GrowingReader | None = None
+        self._stream_lock = threading.Lock()
         self._workers_shutdown = False
         self._whisper_executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix='southside-whisper'
@@ -221,6 +220,7 @@ class PlayingManager(QObject):
 
     def _bindEvents(self) -> None:
         event_bus.subscribe(Events.SONG_CHANGED, self._onSongChangedEvent)
+        event_bus.subscribe(Events.PLAY_STATE_CHANGED, self._onPlayStateChanged)
         event_bus.subscribe(Events.SONG_FINISH, self.onSongFinish)
         event_bus.subscribe(Events.PLAY_NEXT, lambda: self.playNext(True))
         event_bus.subscribe(Events.PLAY_LAST, self.playLast)
@@ -522,7 +522,7 @@ class PlayingManager(QObject):
         self.current_song = None
         self.current_song_audio = None
         self.clearPreload()
-        self._terminateStreamProcesses()
+        self._cancelStream()
         self._ft_worker.shutdown()
 
     def stopPlaybackForShutdown(self) -> None:
@@ -530,55 +530,12 @@ class PlayingManager(QObject):
         if player is not None:
             player.stop()
 
-    def _registerStreamProcess(self, process: subprocess.Popen[bytes]) -> None:
-        with self._stream_process_lock:
-            self._stream_processes.add(process)
-
-    def _unregisterStreamProcess(self, process: subprocess.Popen[bytes]) -> None:
-        with self._stream_process_lock:
-            self._stream_processes.discard(process)
-
-    def _terminateStreamProcesses(self) -> None:
-        with self._stream_process_lock:
-            processes = list(self._stream_processes)
-            self._stream_processes.clear()
-        for process in processes:
-            if self._workers_shutdown:
-                self._terminateProcess(process)
-            else:
-                threading.Thread(
-                    target=self._terminateProcess, args=(process,), daemon=True
-                ).start()
-
-    @staticmethod
-    def _terminateProcess(
-        process: subprocess.Popen[bytes],
-        timeout: float = 0.5,
-    ) -> None:
-        if process.poll() is None:
-            try:
-                process.terminate()
-            except OSError:
-                pass
-            try:
-                process.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                try:
-                    process.kill()
-                except OSError:
-                    pass
-                try:
-                    process.wait(timeout=timeout)
-                except Exception:
-                    pass
-            except Exception:
-                pass
-        for pipe in (process.stdin, process.stdout, process.stderr):
-            try:
-                if pipe is not None:
-                    pipe.close()
-            except Exception:
-                pass
+    def _cancelStream(self) -> None:
+        with self._stream_lock:
+            reader = self._stream_reader
+            self._stream_reader = None
+        if reader is not None:
+            reader.abort()
 
     def _warmFreeThreadedWorker(self) -> None:
         self._callFreeThreadedWorker('base64_decode', {'data': ''}, timeout=10.0)
@@ -702,16 +659,9 @@ class PlayingManager(QObject):
         self.clearPreload()
         self.preloaded = False
         self.current_song_audio = None
-        self._stream_analysis_tail = None
         if player is not None and song is not None:
-            player.loadPrepared(
-                PreparedAudioBuffer(
-                    np.zeros((0, player.channels), dtype=np.float32),
-                    player.sample_rate,
-                    player.channels,
-                )
-            )
-        self._terminateStreamProcesses()
+            player.unload()
+        self._cancelStream()
         if song is None or player is None:
             return
 
@@ -724,7 +674,6 @@ class PlayingManager(QObject):
         event_bus.emit(Events.PLAYBACK_SONG_LOADING, song)
         self._playDownloadingStorable(
             song,
-            not song.imageCached(),
             play_seq,
             False,
             position,
@@ -834,7 +783,7 @@ class PlayingManager(QObject):
         if (
             self._reserved_next is not None
             and self._reserved_next.mode == mode
-            and self._reserved_next.by_user == by_user
+            and (mode != 'Repeat one' or self._reserved_next.by_user == by_user)
             and self.isSelectionCurrent(self._reserved_next)
         ):
             return self._reserved_next
@@ -1014,11 +963,9 @@ class PlayingManager(QObject):
         self._transition_end = boundary[1] if self.crossfading else None
         if self.crossfading:
             event_bus.emit(Events.START_CROSSFADE)
-        result: dict[str, object] = {'audio': audio}
         self._finishPlaybackLoad(
-            selection.song, self._play_seq, result, player.is_paused, False, audio
+            selection.song, self._play_seq, player.is_paused, False
         )
-        self._loadPlaybackImageAsync(selection.song, self._play_seq)
 
     def refreshCrossfade(self) -> None:
         player = self._player
@@ -1257,7 +1204,11 @@ class PlayingManager(QObject):
 
     def getDisplayLength(self) -> float:
         player = self._player
-        return player.getLength() if player is not None else 0.0
+        if player is None:
+            return 0.0
+        if player._growing_file_path is not None:
+            return max(self.total_length, player.getLength())
+        return player.getLength()
 
     def getDisplayLoadedTime(self) -> float:
         player = self._player
@@ -1303,7 +1254,7 @@ class PlayingManager(QObject):
         player = self._player
         song = self.current_song
         following = self.next_song_audio
-        tail = self._stream_analysis_tail
+        current = self.current_song_audio
         if (
             player is None
             or song is None
@@ -1311,12 +1262,11 @@ class PlayingManager(QObject):
             or not self.isSelectionCurrent(selection)
         ):
             return
-        if not cfg.enable_crossfade or tail is None or not len(tail):
+        if not cfg.enable_crossfade or current is None:
             self._queuePreloadedSong(selection)
             return
         play_seq = self._play_seq
         preload_seq = self._preload_download_seq
-        rate = player.sample_rate
         duration = player.getLength()
         current_gain = player.loudness_gain
         next_gain = self.next_song_gain
@@ -1334,17 +1284,8 @@ class PlayingManager(QObject):
 
         def _compute() -> None:
             try:
-                peak = np.nextafter(1.0, 0.0, dtype=np.float32)
-                pcm = np.clip(tail, -1.0, peak)
-                pcm = (pcm * 2**31).astype('<i4', copy=False)
-                analysis_audio = AudioSegment_(
-                    data=pcm.tobytes(),
-                    sample_width=4,
-                    frame_rate=rate,
-                    channels=_STREAM_CHANNELS,
-                )
                 info = self._computeCrossfadeInfo(
-                    analysis_audio,
+                    current,
                     following,
                     current_song_id=song.content_cache_hash or None,
                     next_song_id=selection.song.content_cache_hash or None,
@@ -1403,19 +1344,16 @@ class PlayingManager(QObject):
         if self.personal_fm and self.current_index >= len(self.playlist) - 3:
             self._appendPersonalFMSongsAsync()
         player = self._player
-        if player is None or not player.isPlaying():
+        if player is not None:
+            self._onPlayStateChanged(player.isPlaying())
+
+    def _onPlayStateChanged(self, playing: bool) -> None:
+        if not playing or self.current_song is None or self._preload_triggered:
             return
-        if (
-            not self._preload_triggered
-            and self.getNextSong(
-                self.play_mode,
-                reserve=True,
-            )
-            is not None
-        ):
+        if self.getNextSong(self.play_mode, reserve=True) is not None:
             self._preload_triggered = True
             self.preloadNextSong()
-        if self.getNextSong(self.play_mode) is None:
+        else:
             self.preloaded = True
 
     def _setStorableLoudness(
@@ -1455,17 +1393,6 @@ class PlayingManager(QObject):
             song_storable.loaded_loudness_gain
             and song_storable.target_lufs == cfg.target_lufs
         )
-
-    def _applyStoredLoudnessGain(self, song_storable: SongStorable) -> None:
-        player = self._player
-        if player is None:
-            return
-        gain = (
-            song_storable.loudness_gain
-            if song_storable.target_lufs == cfg.target_lufs
-            else 1.0
-        )
-        player.setGain(gain)
 
     def refreshLoudnessGain(self) -> None:
         player = self._player
@@ -1580,17 +1507,9 @@ class PlayingManager(QObject):
                     else:
                         with lock:
                             song_path = next_song.getMusicPath()
-                    cache_key = next_song.content_cache_hash
-                    cached = getCachedAudio(cache_key) if cache_key else None
-                    if cached is not None:
-                        audio = cached
-                    else:
-                        audio = decodeAudioWithSidecar(
-                            song_path,
-                            self._ft_worker,
-                        )
-                        if cache_key:
-                            cacheDecodedAudio(cache_key, audio)
+                    audio = self._loadStorableAudio(
+                        next_song, Path(song_path), lambda _: _is_preload_current()
+                    )
                 except Exception as e:
 
                     def _apply_failure(error: Exception) -> None:
@@ -1671,7 +1590,7 @@ class PlayingManager(QObject):
                         self._whisper_next_song = next_song
                         self._queueWhisperLyrics(next_song)
                     if current_audio is None:
-                        if self._stream_analysis_tail is not None:
+                        if self.current_song_audio is not None:
                             self._queueStreamCrossfade(selection)
                         elif getattr(self._player, '_growing_file_path', None) is None:
                             self._queuePreloadedSong(selection)
@@ -1771,7 +1690,6 @@ class PlayingManager(QObject):
                 player.setPosition(0)
             return
 
-        self.clearPreload()
         self.playSongAtIndex(selection.index)
 
     def continueLastSong(self, index: int) -> None:
@@ -1791,8 +1709,6 @@ class PlayingManager(QObject):
         if index < 0 or index >= len(self.playlist):
             return
 
-        self._cancelCrossfadePlayback()
-        self.clearPreload()
         self.current_index = index
         self.playStorable(self.playlist[index])
 
@@ -1801,8 +1717,6 @@ class PlayingManager(QObject):
             self.current_index = self.playlist.index(storable)
         except ValueError:
             return
-        self._cancelCrossfadePlayback()
-        self.clearPreload()
         self.playStorable(storable)
 
     def _heartModeSeed(self) -> SongStorable | None:
@@ -2165,7 +2079,7 @@ class PlayingManager(QObject):
         def _current() -> bool:
             return (
                 play_seq == self._play_seq
-                and request_br == self._request_br
+                and (not music_missing or request_br == self._request_br)
                 and (preload_seq is None or preload_seq == self._preload_download_seq)
             )
 
@@ -2303,17 +2217,32 @@ class PlayingManager(QObject):
     def _loadStorableAudio(
         self,
         song_storable: SongStorable,
-        preloaded_audio: AudioSegment_ | None = None,
-    ) -> AudioSegment_ | Any:
-        if preloaded_audio is not None:
-            return preloaded_audio
-
-        music_path = song_storable.getMusicPath()
+        music_path: Path,
+        progress: Callable[[DecodedTrack], bool],
+    ) -> AudioSegment_:
         cache_key = song_storable.content_cache_hash
         cached = getCachedAudio(cache_key) if cache_key else None
-        if cached is not None:
+        mix_rate = getattr(self._player, 'mix_rate', None)
+        if cached is not None and (not mix_rate or cached.frame_rate == mix_rate):
             return cached
-        audio = decodeAudioWithSidecar(music_path, self._ft_worker)
+        published = False
+
+        def _progress(track: DecodedTrack) -> bool:
+            nonlocal published
+            published = True
+            return progress(track)
+
+        try:
+            track = decodeTrack(music_path, mix_rate, _progress)
+        except AudioDecodeError:
+            if published:
+                raise
+            audio = decodeAudioWithSidecar(music_path, self._ft_worker)
+        else:
+            assert isinstance(track.samples, PcmBuffer)
+            audio = FileAudioSegment(
+                track.samples, len(track.samples), 4, track.sample_rate, track.channels
+            )
         if cache_key:
             cacheDecodedAudio(cache_key, audio)
         return audio
@@ -2359,11 +2288,14 @@ class PlayingManager(QObject):
         result: dict[str, object] = {}
 
         def _load() -> None:
+            song_storable.ensureDetails()
             self._loadPlaybackImage(song_storable, result, target)
 
         def _apply() -> None:
             if play_seq != self._play_seq or self.current_song is not song_storable:
                 return
+            if song_storable.duration > 0:
+                self.total_length = song_storable.duration / 1000
             image_bytes = result.get('image')
             image = result.get('image_qimage')
             image_png = result.get('image_png')
@@ -2377,22 +2309,33 @@ class PlayingManager(QObject):
                     image,
                     image_png if isinstance(image_png, bytes) else b'',
                 )
+            else:
+                event_bus.emit(Events.PLAYBACK_IMAGE_LOADED, song_storable, b'')
 
-        asyncTask(_load, (), self._mwindow_obj, _apply)
+        def _ready(success: bool) -> None:
+            if play_seq != self._play_seq or self.current_song is not song_storable:
+                return
+            if success:
+                asyncTask(_load, (), self._mwindow_obj, _apply)
+            else:
+                _apply()
+
+        if song_storable.imageCached():
+            _ready(True)
+        else:
+            self._downloadStorableMissingAssets(song_storable, True, False, _ready)
 
     def _finishPlaybackLoad(
         self,
         song_storable: SongStorable,
         play_seq: int,
-        result: dict[str, object],
         pause_after_load: bool,
         mark_loaded: bool,
-        gain_audio: AudioSegment_ | None,
     ) -> None:
         if play_seq != self._play_seq or self.current_song is not song_storable:
             return
 
-        if gain_audio is not None:
+        if self._stream_reader is None and song_storable.content_cache_hash:
 
             def _setMaxBr() -> None:
                 target_br = min(
@@ -2406,14 +2349,11 @@ class PlayingManager(QObject):
                         and self.current_song is song_storable
                     ):
                         self._logger.debug(f'max usable br: {target_br}')
-                        if self.crossfading:
-                            if target_br != self._request_br:
-                                self._request_br = target_br
-                                event_bus.emit(Events.REQUEST_BR_CHANGED, target_br)
-                                self.clearPreload()
-                                self._onSongChangedEvent(song_storable)
-                        else:
-                            self.setRequestBr(target_br)
+                        if target_br != self._request_br:
+                            self._request_br = target_br
+                            event_bus.emit(Events.REQUEST_BR_CHANGED, target_br)
+                            self.clearPreload()
+                            self._onSongChangedEvent(song_storable)
 
                 self._schedule(_applyMaxBr)
 
@@ -2432,26 +2372,13 @@ class PlayingManager(QObject):
         if playlist_changed:
             event_bus.emit(Events.PLAYLIST_CHANGED)
         self._show_original_lyrics(song_storable)
-        self._compute_gain_async(song_storable, gain_audio, play_seq)
         self._queueBeatThis(song_storable)
         self._download_update_lyrics(song_storable)
 
         event_bus.emit(Events.SONG_CHANGED, song_storable)
-        image_bytes = result.get('image')
-        image = result.get('image_qimage')
-        image_png = result.get('image_png')
-        avg_color = result.get('avg_color')
-        if isinstance(image_bytes, bytes) and isinstance(image, QImage):
-            event_bus.emit(
-                Events.PLAYBACK_IMAGE_LOADED,
-                song_storable,
-                image_bytes,
-                avg_color,
-                image,
-                image_png if isinstance(image_png, bytes) else b'',
-            )
         event_bus.emit(Events.PLAY_STATE_CHANGED, not pause_after_load)
         event_bus.emit(Events.POST_PLAY_STORABLE, song_storable)
+        self._loadPlaybackImageAsync(song_storable, play_seq)
 
         previous = self._last_storable
         started = timeLib.time()
@@ -2482,478 +2409,249 @@ class PlayingManager(QObject):
 
         asyncTask(_logAction, (), self._mwindow_obj)
 
+    def _startTrack(
+        self,
+        song: SongStorable,
+        track: PreparedAudioBuffer | DecodedTrack,
+        path: Path | None,
+        restore_position: float | None,
+        pause_after_load: bool,
+        current: Callable[[], bool],
+    ) -> bool:
+        player = self._player
+        if player is None:
+            return False
+        if isinstance(track, DecodedTrack):
+            assert path is not None and isinstance(track.samples, PcmBuffer)
+            track = PreparedAudioBuffer(
+                track.samples, track.sample_rate, track.channels
+            )
+        gain = song.loudness_gain if song.target_lufs == cfg.target_lufs else 1.0
+        return player.startPrepared(
+            track, path, gain, restore_position, pause_after_load, current
+        )
+
     def _playDownloadingStorable(
         self,
         song_storable: SongStorable,
-        image_missing: bool,
         play_seq: int,
         mark_loaded: bool,
         restore_position: float | None = None,
         pause_after_load: bool = False,
     ) -> None:
-        self._stream_analysis_tail = None
         player = self._player
         if player is None:
             return
-        device_id = player._device_id
         request_br = self._request_br
-
-        class PrepareInfo(TypedDict):
-            error: str | None
-            image_hash: str
-            music_url: str | None
-            sample_rate: int
-            request_br: int
-
-        prepared: PrepareInfo = PrepareInfo(
-            error=None,
-            image_hash='',
-            music_url=None,
-            sample_rate=0,
-            request_br=request_br,
-        )
-        stream_sample_rate = 0
-        result: dict[str, object] = {}
         audio_hash = ''
-        state = {
-            'started': False,
-            'starting': False,
-            'cancelled': False,
-        }
-        temp_path: Path | None = None
+        path: Path | None = None
+        audio: FileAudioSegment | None = None
+        started = False
 
         def _is_current() -> bool:
             return play_seq == self._play_seq and self.current_song is song_storable
 
-        def _refresh_current_audio() -> None:
+        def _notify() -> None:
             if not _is_current():
                 return
-            try:
-                audio = self._loadStorableAudio(song_storable)
-            except Exception:
-                self._logger.exception('failed to load completed streaming audio')
-                return
-
-            def _apply() -> None:
-                if not _is_current():
-                    return
-                self.current_song_audio = audio
-                self._compute_gain_async(song_storable, audio, play_seq)
-
-            self._schedule(_apply)
-
-        def _cleanup(path: Path) -> None:
-            try:
-                path.unlink(missing_ok=True)
-            except OSError:
-                self._logger.exception('failed to delete stream temp file')
-
-        def _try_start_playback() -> None:
-            state['starting'] = False
-            if state['started'] or not _is_current():
-                return
-            player = self._player
-            if player is None:
-                return
-            if player.getLength() <= 0:
-                return
-
-            state['started'] = True
+            if request_br != self._request_br:
+                self._request_br = request_br
+                event_bus.emit(Events.REQUEST_BR_CHANGED, request_br)
             self.total_length = self._storableDuration(
-                song_storable,
-                player.getLength(),
+                song_storable, player.getLength()
             )
-            self._applyStoredLoudnessGain(song_storable)
-            if restore_position is None:
-                player.play()
-            else:
-                position = min(restore_position, player.getLength())
-                if pause_after_load:
-                    player.setPosition(position)
-                    player.is_paused = True
-                else:
-                    threading.Thread(
-                        target=player.playFromPosition,
-                        args=(position,),
-                        daemon=True,
-                    ).start()
             self._finishPlaybackLoad(
-                song_storable,
-                play_seq,
-                result,
-                pause_after_load,
-                mark_loaded,
-                None,
+                song_storable, play_seq, player.is_paused, mark_loaded
             )
-            self._loadPlaybackImageAsync(song_storable, play_seq)
 
-        def _schedule_start() -> None:
-            if state['started'] or state['starting']:
-                return
-            state['starting'] = True
-            self._schedule(_try_start_playback)
+        def _progress(track: DecodedTrack, complete: bool = False) -> bool:
+            nonlocal started
+            if not _is_current():
+                return False
+            if not started and (
+                complete
+                or len(track.samples) / track.sample_rate >= (restore_position or 0)
+            ):
+                started = self._startTrack(
+                    song_storable,
+                    track,
+                    path,
+                    restore_position,
+                    pause_after_load,
+                    _is_current,
+                )
+                if not started:
+                    return False
+                self._schedule(_notify)
+            return True
 
         def _emit_progress(progress: float) -> None:
             if _is_current():
                 event_bus.emit(Events.UPDATE_LOADING_PROGRESS, progress)
 
-        def _stop_progress() -> None:
-            if _is_current():
-                event_bus.emit(Events.STOP_PROGRESS_LOADING)
-
         report_progress = throttledProgress(
             lambda progress: self._schedule(_emit_progress, progress)
         )
 
-        def _decode_stream(path: Path, music_url: str) -> None:
-            analysis_chunks: list[np.ndarray] = []
-            analysis_frames = 0
-            tail = None
-            success = False
-            process = None
-            downloader = None
-            try:
-                if not _is_current():
-                    return
-                process = subprocess.Popen(
-                    [
-                        AudioSegment_.converter,
-                        '-hide_banner',
-                        '-loglevel',
-                        'error',
-                        '-i',
-                        'pipe:0',
-                        '-vn',
-                        '-f',
-                        'f32le',
-                        '-acodec',
-                        'pcm_f32le',
-                        '-ac',
-                        str(_STREAM_CHANNELS),
-                        '-ar',
-                        str(stream_sample_rate),
-                        'pipe:1',
-                    ],
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
-                )
-                self._registerStreamProcess(process)
-                stdout = process.stdout
-                if not _is_current() or stdout is None:
-                    return
-                downloader = threading.Thread(
-                    target=_download, args=(path, music_url, process), daemon=True
-                )
-                downloader.start()
-                while True:
-                    pcm_data = stdout.read(stream_sample_rate * _STREAM_CHANNELS * 4)
-                    if not pcm_data:
-                        break
-                    player = self._player
-                    if player is None or not _is_current():
-                        return
-                    valid_len = len(pcm_data) - (len(pcm_data) % (_STREAM_CHANNELS * 4))
-                    chunk = (
-                        np
-                        .frombuffer(pcm_data[:valid_len], dtype='<f4')
-                        .reshape(-1, _STREAM_CHANNELS)
-                        .astype(np.float32, copy=True)
-                    )
-                    loaded_time = player.appendGrowingStreamPcm(
-                        path,
-                        pcm_data,
-                        _STREAM_CHANNELS,
-                    )
-                    analysis_chunks.append(chunk)
-                    analysis_frames += len(chunk)
-                    max_frames = _STREAM_ANALYSIS_SECONDS * stream_sample_rate
-                    if analysis_frames > max_frames:
-                        trim = analysis_frames - max_frames
-                        while trim > 0 and analysis_chunks:
-                            first = analysis_chunks[0]
-                            if len(first) <= trim:
-                                trim -= len(first)
-                                analysis_frames -= len(first)
-                                analysis_chunks.pop(0)
-                            else:
-                                analysis_chunks[0] = first[trim:]
-                                analysis_frames -= trim
-                                trim = 0
-                    if loaded_time >= (
-                        _STREAM_PLAY_MIN_SECONDS + (restore_position or 0.0)
-                    ):
-                        _schedule_start()
-                returncode = process.wait()
-                if returncode == 0 and analysis_chunks and _is_current():
-                    tail = np.concatenate(analysis_chunks, axis=0)
-                    success = True
-            except Exception:
-                if _is_current():
-                    self._logger.exception('failed to decode streaming audio')
-            finally:
-                if process is not None:
-                    if process.poll() is None:
-                        state['cancelled'] = True
-                        self._terminateProcess(process, timeout=0.3)
-                    self._unregisterStreamProcess(process)
-                if downloader is not None and downloader.ident is not None:
-                    downloader.join()
-                _cleanup(path)
-                self._schedule(
-                    _on_stream_finished, path, success and bool(audio_hash), tail
-                )
-
-        def _download(
-            path: Path,
-            music_url: str,
-            process: subprocess.Popen[bytes],
-        ) -> None:
+        def _download(reader: GrowingReader, url: str) -> None:
             nonlocal audio_hash
             digest = hashlib.sha256()
             downloaded = 0
-            total_size = 0
             try:
                 with requests.get(
-                    music_url,
-                    headers=_AUDIO_HEADERS,
-                    stream=True,
-                    timeout=30,
+                    url, headers=_AUDIO_HEADERS, stream=True, timeout=30
                 ) as response:
                     response.raise_for_status()
-                    content_length = response.headers.get('content-length')
-                    if content_length:
-                        total_size = int(content_length)
-
-                    stdin = process.stdin
-                    with open(path, 'wb') as f:
-                        for chunk in response.iter_content(chunk_size=65536):
-                            if not chunk:
-                                continue
-                            if state['cancelled'] or not _is_current():
-                                return
-                            f.write(chunk)
-                            digest.update(chunk)
-                            if stdin is not None:
-                                try:
-                                    stdin.write(chunk)
-                                    stdin.flush()
-                                except (BrokenPipeError, OSError):
-                                    stdin = None
-                            downloaded += len(chunk)
-                            if total_size > 0:
-                                report_progress(downloaded / total_size)
-
-                if state['cancelled'] or not _is_current() or not downloaded:
-                    return
-                cache_hash = digest.hexdigest()
-                commitCacheFile(path, cache_hash)
-                audio_hash = cache_hash
+                    total = int(response.headers.get('content-length') or 0)
+                    if (
+                        response.headers.get('content-encoding', 'identity')
+                        != 'identity'
+                    ):
+                        total = 0
+                    for chunk in response.iter_content(chunk_size=16384):
+                        if not _is_current():
+                            return
+                        if not chunk:
+                            continue
+                        if reader.write(chunk) != len(chunk):
+                            return
+                        digest.update(chunk)
+                        downloaded += len(chunk)
+                        if total > 0:
+                            report_progress(downloaded / total)
+                if downloaded and (not total or downloaded == total):
+                    audio_hash = digest.hexdigest()
             except Exception:
-                if not state['cancelled'] and _is_current():
+                if _is_current():
                     self._logger.exception('failed to download streaming audio')
             finally:
-                try:
-                    if process.stdin is not None:
-                        process.stdin.close()
-                except (OSError, ValueError):
-                    pass
+                reader.closeWrite()
 
-        def _on_stream_finished(
-            path: Path, success: bool, tail: np.ndarray | None
-        ) -> None:
-            if not _is_current():
-                return
-            _stop_progress()
-            player = self._player
-            if player is None:
-                return
-            player.finishGrowingStream(path)
-            if audio_hash:
-                song_storable.applyCacheHashes(audio_hash=audio_hash)
-                scheduleFavoritesSave()
-            if not success:
-                if state['started']:
-                    if self.next_song_selection is not None:
-                        self._queuePreloadedSong(self.next_song_selection)
-                    return
-                if audio_hash:
-                    self.playStorable(
-                        song_storable,
-                        restore_position=restore_position,
-                        pause_after_load=pause_after_load,
-                    )
-                else:
-                    self._emitError(
-                        tr('playing_manager.playback_failed'),
-                        tr('playing_manager.failed_to_download_missing_cached_files'),
-                    )
-                return
-            if not state['started'] and player.getLength() <= 0:
-                self._emitError(
-                    tr('playing_manager.playback_failed'),
-                    tr('playing_manager.failed_to_start_streaming_playback'),
+        def _outputRate(rate: int) -> int:
+            if player.mix_rate:
+                return player.mix_rate
+            device_id = player._device_id
+            device = sd.query_devices(device_id, 'output')
+            channels = min(2, int(device['max_output_channels']))
+            try:
+                sd.check_output_settings(
+                    device=device_id,
+                    channels=channels,
+                    dtype='float32',
+                    samplerate=rate,
                 )
-                return
-            self._stream_analysis_tail = tail
-            if state['started']:
-                self.total_length = self._storableDuration(
-                    song_storable,
-                    player.getLength(),
+            except sd.PortAudioError:
+                rate = int(device['default_samplerate'])
+                sd.check_output_settings(
+                    device=device_id,
+                    channels=channels,
+                    dtype='float32',
+                    samplerate=rate,
                 )
-                self._queueBeatThis(song_storable)
-                if cfg.whisper_enabled:
-                    self._download_update_lyrics(song_storable)
-            else:
-                _try_start_playback()
-            if self.next_song_selection is not None:
-                self._queueStreamCrossfade(self.next_song_selection)
-            threading.Thread(target=_refresh_current_audio, daemon=True).start()
+            return rate
 
         def _prepare() -> None:
-            nonlocal temp_path, stream_sample_rate
+            nonlocal request_br, path, audio, audio_hash
             try:
-                if image_missing:
-                    detail = getBackend().getTrackDetail(song_storable.id)
-                    song_storable.ensureDetails(detail)
-                    response = requests.get(detail.cover_url, timeout=30)
-                    response.raise_for_status()
-                    if not response.content:
-                        raise ValueError('Empty playback image')
-                    prepared['image_hash'] = storeCacheFile(
-                        response.content, IMAGE_DATA_DIR
-                    )
-                else:
-                    song_storable.ensureDetails()
-                if not _is_current():
-                    return
-                prepared['request_br'] = min(
-                    getBackend().getSongQualityPrivilege(song_storable.id).max_br,
+                backend = getBackend()
+                request_br = min(
+                    backend.getSongQualityPrivilege(song_storable.id).max_br,
                     self.ctx.config.target_request_br,
                 )
-                audio = getBackend().getTrackAudio(
-                    str(song_storable.id),
-                    bitrate=prepared['request_br'],
-                )
-                prepared['music_url'] = audio.url
-                prepared['sample_rate'] = audio.sample_rate
-                if audio.url and prepared['sample_rate'] <= 0:
-                    probe = subprocess.run(
-                        [
-                            get_prober_name(),
-                            '-v',
-                            'error',
-                            '-select_streams',
-                            'a:0',
-                            '-show_entries',
-                            'stream=sample_rate',
-                            '-of',
-                            'default=noprint_wrappers=1:nokey=1',
-                            audio.url,
-                        ],
-                        capture_output=True,
-                        check=True,
-                        timeout=30,
-                    )
-                    prepared['sample_rate'] = int(probe.stdout.strip())
-                if prepared['sample_rate'] <= 0:
-                    raise ValueError('Invalid streaming audio sample rate')
-                if not _is_current() or not audio.url:
+                if not _is_current():
                     return
-                stream_sample_rate = prepared['sample_rate']
-                device = sd.query_devices(device_id, 'output')
-                channels = min(_STREAM_CHANNELS, int(device['max_output_channels']))
-                try:
-                    sd.check_output_settings(
-                        device=device_id,
-                        channels=channels,
-                        dtype='float32',
-                        samplerate=stream_sample_rate,
-                    )
-                except sd.PortAudioError:
-                    stream_sample_rate = int(device['default_samplerate'])
-                    sd.check_output_settings(
-                        device=device_id,
-                        channels=channels,
-                        dtype='float32',
-                        samplerate=stream_sample_rate,
-                    )
-                    self._logger.info(
-                        'streaming audio resampled for output device: %s -> %s Hz',
-                        prepared['sample_rate'],
-                        stream_sample_rate,
-                    )
+                url = backend.getTrackAudio(
+                    str(song_storable.id), bitrate=request_br
+                ).url
+                if not url or not _is_current():
+                    return
                 os.makedirs(MUSIC_DATA_DIR, exist_ok=True)
                 fd, raw_path = tempfile.mkstemp(
                     prefix='stream_', suffix='.part', dir=MUSIC_DATA_DIR
                 )
                 os.close(fd)
-                temp_path = Path(raw_path)
-            except Exception as e:
-                prepared['error'] = str(e)
-
-        def _on_prepared() -> None:
-            player = self._player
-            if not _is_current() or player is None:
-                if temp_path is not None:
-                    _cleanup(temp_path)
+                path = Path(raw_path)
+                with GrowingReader(path) as reader:
+                    with self._stream_lock:
+                        if not _is_current():
+                            return
+                        self._stream_reader = reader
+                    downloader = threading.Thread(
+                        target=_download, args=(reader, url), daemon=True
+                    )
+                    downloader.start()
+                    try:
+                        track = decodeTrack(reader, _outputRate, _progress)
+                    except AudioDecodeError:
+                        downloader.join()
+                        if not audio_hash or started or not _is_current():
+                            raise
+                        track = decodeTrack(path, _outputRate, _progress)
+                    finally:
+                        downloader.join()
+                if not audio_hash or not _is_current():
+                    return
+                if not _progress(track, complete=True):
+                    return
+                assert isinstance(track.samples, PcmBuffer)
+                audio = FileAudioSegment(
+                    track.samples,
+                    len(track.samples),
+                    4,
+                    track.sample_rate,
+                    track.channels,
+                )
+                try:
+                    commitCacheFile(path, audio_hash)
+                except OSError:
+                    self._logger.exception('failed to save streaming audio')
+                    audio_hash = ''
+            except InterruptedError:
                 return
-            if prepared['error'] is not None:
-                self._logger.warning(
-                    f'failed to prepare streaming playback: {prepared["error"]}'
-                )
-                self._emitError(
-                    tr('playing_manager.playback_failed'),
-                    tr('playing_manager.failed_to_download_missing_cached_files'),
-                )
-                return
-
-            if prepared['request_br'] != self._request_br:
-                self._request_br = prepared['request_br']
-                event_bus.emit(Events.REQUEST_BR_CHANGED, self._request_br)
-
-            if image_missing:
-                song_storable.applyCacheHashes(image_hash=prepared['image_hash'])
-                scheduleFavoritesSave()
-                event_bus.emit(Events.IMAGE_ASSET_PERSISTED, song_storable)
-
-            music_url = prepared['music_url']
-            if not music_url or temp_path is None:
-                self._emitError(
-                    tr('playing_manager.playback_failed'),
-                    tr('playing_manager.failed_to_download_missing_cached_files'),
-                )
-                return
-            if player._device_id != device_id:
-                _cleanup(temp_path)
-                self._playDownloadingStorable(
-                    song_storable,
-                    False,
-                    play_seq,
-                    mark_loaded,
-                    restore_position,
-                    pause_after_load,
-                )
-                return
-            try:
-                player.loadGrowingStream(
-                    temp_path, stream_sample_rate, _STREAM_CHANNELS
-                )
             except Exception:
-                _cleanup(temp_path)
-                self._logger.exception('failed to start streaming playback')
+                if _is_current():
+                    self._logger.exception('failed to prepare streaming playback')
+            finally:
+                if path is not None:
+                    try:
+                        path.unlink(missing_ok=True)
+                    except OSError:
+                        self._logger.exception('failed to delete stream temp file')
+
+        def _on_stream_finished() -> None:
+            if not _is_current():
+                return
+            self._stream_reader = None
+            event_bus.emit(Events.STOP_PROGRESS_LOADING)
+            if not started or audio is None or path is None:
+                if started:
+                    player.unload()
+                    self.clearPreload()
+                    event_bus.emit(Events.PLAY_STATE_CHANGED, False)
                 self._emitError(
                     tr('playing_manager.playback_failed'),
                     tr('playing_manager.failed_to_start_streaming_playback'),
                 )
                 return
-            event_bus.emit(Events.START_PROGRESS_LOADING)
-            event_bus.emit(Events.UPDATE_LOADING_PROGRESS, 0.0)
-            threading.Thread(
-                target=_decode_stream, args=(temp_path, music_url), daemon=True
-            ).start()
+            player.finishGrowingStream(path)
+            self.current_song_audio = audio
+            if audio_hash:
+                song_storable.applyCacheHashes(audio_hash=audio_hash)
+                scheduleFavoritesSave()
+                cacheDecodedAudio(audio_hash, audio)
+            self.total_length = self._storableDuration(
+                song_storable, player.getLength()
+            )
+            self._compute_gain_async(song_storable, audio, play_seq)
+            self._queueBeatThis(song_storable)
+            if cfg.whisper_enabled:
+                self._download_update_lyrics(song_storable)
+            if self.next_song_selection is not None:
+                self._queueStreamCrossfade(self.next_song_selection)
 
-        asyncTask(_prepare, (), self._mwindow_obj, _on_prepared)
+        event_bus.emit(Events.START_PROGRESS_LOADING)
+        event_bus.emit(Events.UPDATE_LOADING_PROGRESS, 0.0)
+        asyncTask(_prepare, (), self._mwindow_obj, _on_stream_finished)
 
     def _selectStorableForPlayback(self, song_storable: SongStorable) -> SongStorable:
         if 0 <= self.current_index < len(self.playlist):
@@ -2982,25 +2680,27 @@ class PlayingManager(QObject):
         pause_after_load: bool = False,
         mark_loaded: bool = False,
     ) -> None:
-        self.clearPreload()
-        song_storable = self._selectStorableForPlayback(song_storable)
-        self._logger.debug(f'{song_storable.target_lufs=} {cfg.target_lufs=}')
-
+        prepared = (
+            self._next_song_buffer
+            if preloaded_audio is not None and preloaded_audio is self.next_song_audio
+            else None
+        )
         player = self._player
         if player is None:
             return
 
+        self._play_seq += 1
+        play_seq = self._play_seq
+        self._cancelStream()
+        player.unload()
         self._cancelCrossfadePlayback()
-        image_missing, music_missing = self._storable_asset_missing(song_storable)
-        player.stop(drain_stream=False)
+        self.clearPreload()
+        song_storable = self._selectStorableForPlayback(song_storable)
         player.setVolume(1.0)
         self.current_song = song_storable
         self.current_song_audio = None
         self._resetBeatThis()
         self.total_length = self._storableDuration(song_storable)
-        self._play_seq += 1
-        play_seq = self._play_seq
-        self._terminateStreamProcesses()
 
         def _is_current_playback() -> bool:
             return play_seq == self._play_seq and self.current_song is song_storable
@@ -3009,86 +2709,109 @@ class PlayingManager(QObject):
         event_bus.emit(Events.STOP_PROGRESS_LOADING)
         event_bus.emit(Events.PLAYBACK_SONG_LOADING, song_storable)
 
-        if (
-            music_missing
-            and preloaded_audio is None
-            and restore_position is None
-            and not pause_after_load
-        ):
+        if preloaded_audio is None and self._storable_asset_missing(song_storable)[1]:
             self._playDownloadingStorable(
                 song_storable,
-                image_missing,
                 play_seq,
                 mark_loaded,
+                restore_position,
+                pause_after_load,
             )
             return
 
-        if image_missing or music_missing:
-            if not self.ensureAssets(
-                song_storable,
-                lambda: (
-                    self.playStorable(
-                        song_storable,
-                        preloaded_audio,
-                        restore_position,
-                        pause_after_load,
-                        mark_loaded,
-                    )
-                    if _is_current_playback()
-                    else None
-                ),
-            ):
-                return
+        audio = preloaded_audio
+        path: Path | None = None
 
-        result: dict[str, object] = {}
-        cover_target = self._coverTargetSize()
+        def _notify() -> None:
+            if _is_current_playback():
+                self.total_length = self._storableDuration(
+                    song_storable, player.getLength()
+                )
+                self._finishPlaybackLoad(
+                    song_storable, play_seq, player.is_paused, mark_loaded
+                )
+
+        def _start(track: PreparedAudioBuffer | DecodedTrack) -> bool:
+            if not self._startTrack(
+                song_storable,
+                track,
+                path,
+                restore_position,
+                pause_after_load,
+                _is_current_playback,
+            ):
+                return False
+            self._schedule(_notify)
+            return True
+
+        def _progress(track: DecodedTrack) -> bool:
+            nonlocal path
+            if not _is_current_playback():
+                return False
+            if path is None and len(track.samples) / track.sample_rate >= (
+                restore_position or 0
+            ):
+                path = music_path
+                return _start(track)
+            return True
+
+        music_path: Path
 
         def _prepare() -> None:
+            nonlocal audio, path, music_path
             if not _is_current_playback():
                 return
-            mwindow = self._mwindow_obj
-            if mwindow is not None:
-                mwindow._loading_song = True
             try:
-                audio = self._loadStorableAudio(song_storable, preloaded_audio)
-            finally:
-                if mwindow is not None:
-                    mwindow._loading_song = False
+                if audio is None:
+                    music_path = Path(song_storable.getMusicPath())
+                    audio = self._loadStorableAudio(
+                        song_storable, music_path, _progress
+                    )
+                if path is None and _is_current_playback():
+                    _start(prepared or player.prepareBuffer(audio))
+            except InterruptedError:
+                return
+            except Exception:
+                audio = None
+                if _is_current_playback():
+                    self._logger.exception('failed to prepare cached playback')
 
+        window = self._mwindow_obj
+        loading = window is not None and audio is None
+
+        def _finish() -> None:
+            if loading and window is not None:
+                window._loading_song -= 1
             if not _is_current_playback():
                 return
-            result['audio'] = audio
+            if audio is None:
+                if path is not None:
+                    player.unload()
+                    self.clearPreload()
+                    event_bus.emit(Events.PLAY_STATE_CHANGED, False)
+                self._emitError(
+                    tr('playing_manager.playback_failed'),
+                    tr('playing_manager.failed_to_start_streaming_playback'),
+                )
+                return
+            if path is not None:
+                player.finishGrowingStream(path)
             self.current_song_audio = audio
-            player.load(audio)
-            if not _is_current_playback():
-                return
             self.total_length = self._storableDuration(
                 song_storable,
                 player.getLength(),
             )
-            self._applyStoredLoudnessGain(song_storable)
-            if not player.isPlaying():
-                player.play()
+            self._compute_gain_async(song_storable, audio, play_seq)
+            if self.next_song_selection is not None:
+                self._queueStreamCrossfade(self.next_song_selection)
 
-            if restore_position is not None:
-                player.setPosition(restore_position)
-            if pause_after_load:
-                player.pause()
-
-            song_storable.ensureDetails()
-            self._loadPlaybackImage(song_storable, result, cover_target)
-
-        def _finish() -> None:
-            self._finishPlaybackLoad(
-                song_storable,
-                play_seq,
-                result,
-                pause_after_load,
-                mark_loaded,
-                result.get('audio'),  # type: ignore[arg-type]
-            )
-
-        asyncTask(_prepare, (), self._mwindow_obj, _finish)
+        if audio is not None and prepared is not None:
+            _start(prepared)
+            _finish()
+        else:
+            if loading and window is not None:
+                window._loading_song += 1
+            asyncTask(_prepare, (), window, _finish)
 
     def _show_original_lyrics(self, song_storable: SongStorable) -> None:
         if not self.ctx:
@@ -3555,7 +3278,3 @@ class PlayingManager(QObject):
 
         self.current_index = 0
         self.playSongAtIndex(0)
-
-        player = self._player
-        if player is not None and not player.isPlaying():
-            player.play()

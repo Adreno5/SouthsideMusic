@@ -29,6 +29,7 @@ from core.favorites import favorites_manager
 from core.backend import getBackend
 from core.downloader import asyncTask
 from core.icons import bindIcon
+from core.qt_utils import PlaybackPressFilter
 
 from views.song_card import (
     CloudFavoriteSongCard,
@@ -62,7 +63,8 @@ class FavoritesPage(QWidget):
         self.playall_btn = PrimaryPushButton('')
         self.playall_btn.setIcon(FluentIcon.PLAY_SOLID)
         bindText(self.playall_btn, 'favorites_page.play_all')
-        self.playall_btn.clicked.connect(self.playAll)
+        self.playall_btn.installEventFilter(PlaybackPressFilter(self.playall_btn))
+        self.playall_btn.pressed.connect(self.playAll)
         buttons_layout.addWidget(self.playall_btn)
         self.addpl_btn = PushButton('')
         bindText(self.addpl_btn, 'favorites_page.add_to_playlist')
@@ -121,7 +123,7 @@ class FavoritesPage(QWidget):
         self.search_input.textChanged.connect(self._onSearchTextChanged)
         global_layout.addWidget(self.search_input)
 
-        self.song_viewer = SongListWidget(self._createSongCard)
+        self.song_viewer = SongListWidget(self._bindSongCard)
         global_layout.addWidget(self.song_viewer, 1)
 
         self._batch_songs: list[SongStorable] = []
@@ -272,14 +274,20 @@ class FavoritesPage(QWidget):
         self._batch_songs = songs
         self.song_viewer.setSongs(songs)
 
-    def _createSongCard(self, song: SongStorable) -> _SongCardItem:
+    def _bindSongCard(
+        self, song: SongStorable, card: _SongCardItem | None
+    ) -> _SongCardItem:
+        selected = str(song.id) in self._selected_song_ids
+        if card is not None:
+            card.setSong(song, selected)
+            return card
         if self.is_cloud:
             card = CloudFavoriteSongCard(
                 song,
                 self._dp,
                 self._mwindow,
                 self._plp,
-                remove_callback=lambda s=song: self.deleteCloudSong(s),
+                remove_callback=self.deleteCloudSong,
                 parent=self.song_viewer.viewport(),
                 lazy=True,
             )
@@ -289,7 +297,7 @@ class FavoritesPage(QWidget):
                 self._dp,
                 self._mwindow,
                 self._plp,
-                remove_callback=lambda s=song: self.deleteSong(s),
+                remove_callback=self.deleteSong,
                 move_callback=self.moveSong,
                 parent=self.song_viewer.viewport(),
                 lazy=True,
@@ -297,7 +305,7 @@ class FavoritesPage(QWidget):
         card.clicked.connect(self._replaceAndPlay)
         card.queued.connect(self._queueAfterCurrent)
         card.setSelectionMode(self._batch_mode)
-        card.setSelected(str(song.id) in self._selected_song_ids)
+        card.setSelected(selected)
         card.selectionChanged.connect(self._onSongSelectionChanged)
         return card
 
@@ -346,8 +354,8 @@ class FavoritesPage(QWidget):
             card.setSelected(False)
         self._syncBatchButtons()
 
-    def _replaceAndPlay(self, song: SongStorable):
-        self.playAll(False)
+    def _replaceAndPlay(self, song: SongStorable) -> None:
+        self._pm.setPlaylist(list(self._songs()))
         event_bus.emit(Events.PLAY_PLAYLIST_STORABLE, song)
 
     def _queueAfterCurrent(self, song: SongStorable):
@@ -754,7 +762,7 @@ class FavoritesPage(QWidget):
         if folder is not None and self._songs():
             self.ctx.main_window.openRediscovery(folder)
 
-    def playAll(self, tip=True):
+    def playAll(self) -> None:
         self._pm.setPlaylist(list(self._songs()))
         folder_name = (
             self.curr_cloud_folder.folder_name
@@ -764,20 +772,21 @@ class FavoritesPage(QWidget):
             else ''
         )
         event_bus.emit(Events.PLAY_SONG_AT_INDEX, 0)
-        if tip:
-            InfoBar.success(
-                tr('favorites_page.playlist_replaced'),
-                tr(
-                    'favorites_page.playlist_replaced_with_folder_name',
-                    folder_name=folder_name,
-                ),
-                parent=self._mwindow,
-            )
+        InfoBar.success(
+            tr('favorites_page.playlist_replaced'),
+            tr(
+                'favorites_page.playlist_replaced_with_folder_name',
+                folder_name=folder_name,
+            ),
+            parent=self._mwindow,
+        )
 
-    def addFolderToPlaylist(self):
+    def addFolderToPlaylist(self) -> None:
         added_count = 0
+        names = {song.name for song in self._pm.playlist}
         for song in self._songs():
-            if not any(s.name == song.name for s in self._pm.playlist):
+            if song.name not in names:
+                names.add(song.name)
                 self._pm.playlist.append(song)
                 added_count += 1
 

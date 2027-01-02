@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -12,6 +13,7 @@ from unittest.mock import MagicMock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 
 from core import onnx_runtime
+from core import model_proxy
 
 
 class OnnxRuntimeTests(unittest.TestCase):
@@ -195,21 +197,37 @@ class OnnxRuntimeTests(unittest.TestCase):
         }
         calls: list[list[str]] = []
 
-        def run(command: list[str], **kwargs: object) -> SimpleNamespace:
+        def run(command: list[str], **kwargs: object) -> MagicMock:
             calls.append(command)
-            return SimpleNamespace(returncode=0, stdout='')
+            if '--target' in command:
+                target = Path(command[command.index('--target') + 1])
+                self.assertEqual(kwargs['env']['TMPDIR'], str(target.parent.resolve()))
+            process = MagicMock()
+            process.__enter__.return_value = process
+            process.returncode = 0
+            process.stdout = ['Downloading runtime.whl\n', 'Progress 24 of 80\n']
+            return process
 
         def fake_download(url: str, destination: Path, **kwargs: object) -> None:
             destination.parent.mkdir(parents=True, exist_ok=True)
             destination.write_bytes(b'wheel')
 
         progress: list[tuple[str, float]] = []
+        details: list[onnx_runtime.DownloadDetail] = []
         with (
             patch.object(onnx_runtime.requests, 'get', return_value=response),
             patch.object(onnx_runtime, 'downloadFile', side_effect=fake_download),
             patch.object(onnx_runtime.subprocess, 'run', side_effect=run),
+            patch.object(onnx_runtime.subprocess, 'Popen', side_effect=run),
         ):
-            onnx_runtime.installOnnxRuntime(lambda m, f: progress.append((m, f)))
+            onnx_runtime.installOnnxRuntime(
+                lambda m, f: progress.append((m, f)), details.append
+            )
+        self.assertIn(onnx_runtime.DownloadDetail('runtime.whl', 24, 80), details)
+        self.assertIn(onnx_runtime.DownloadDetail('Downloading runtime.whl'), details)
+        for command in calls[:2]:
+            self.assertIn('--verbose', command)
+            self.assertIn('--progress-bar=raw', command)
         self.assertEqual(progress[0], (onnx_runtime.PROGRESS_DOWNLOAD_PIP, 0.0))
         self.assertIn((onnx_runtime.PROGRESS_INSTALL, 0.08), progress)
         self.assertIn((onnx_runtime.PROGRESS_CHECK, 0.4), progress)
@@ -244,6 +262,105 @@ class OnnxRuntimeTests(unittest.TestCase):
             onnx_runtime.installOnnxRuntime(lambda m, f: progress.append((m, f)))
         get.assert_not_called()
         self.assertEqual(progress, [(onnx_runtime.PROGRESS_READY, 1.0)])
+
+    def test_queue_timeout_does_not_release_another_install(self) -> None:
+        progress = MagicMock()
+        with patch.object(onnx_runtime, 'installLock') as lock:
+            lock.acquire.return_value = False
+            with self.assertRaisesRegex(TimeoutError, 'install_queue_timeout'):
+                onnx_runtime.installOnnxRuntime(progress)
+            progress.assert_called_once_with('Waiting for another installation', 0.0)
+            lock.release.assert_not_called()
+
+    def test_silent_pip_is_stopped(self) -> None:
+        with (
+            patch.object(onnx_runtime.subprocess, 'Popen') as popen,
+            patch.object(onnx_runtime, 'monotonic', side_effect=[0, 301, 301]),
+        ):
+            process = popen.return_value.__enter__.return_value
+            process.stdout = []
+            with self.assertRaisesRegex(TimeoutError, 'install_pip_timeout'):
+                onnx_runtime.pipInstall(
+                    Path('pip.whl'), Path(self.temp.name), ['onnxruntime'], False, None
+                )
+            process.kill.assert_called_once()
+
+    def test_manual_proxy_used_by_pip_and_model_requests(self) -> None:
+        for scheme in ('http', 'socks5h'):
+            address = f'{scheme}://127.0.0.1:1080'
+            with (
+                patch.object(model_proxy.cfg, 'model_download_proxy', address),
+                patch.object(onnx_runtime.subprocess, 'Popen') as popen,
+                patch.object(model_proxy.requests, 'get') as get,
+            ):
+                process = popen.return_value.__enter__.return_value
+                process.stdout = []
+                process.returncode = 0
+                onnx_runtime.pipInstall(
+                    Path('test.whl'), Path(self.temp.name), ['onnxruntime'], False, None
+                )
+                command = popen.call_args.args[0]
+                self.assertEqual(command[command.index('--proxy') + 1], address)
+                self.assertEqual(popen.call_args.kwargs['env']['HTTPS_PROXY'], address)
+                model_proxy.checkModelNetwork()
+                self.assertEqual(get.call_count, 3)
+                for call in get.call_args_list:
+                    self.assertEqual(
+                        call.kwargs['proxies'], {'http': address, 'https': address}
+                    )
+
+    def test_proxy_validation_and_system_label(self) -> None:
+        for value in (
+            'socks5h://host:0',
+            'http://test:70000',
+            'http://u:p@host:8000',
+            'ftp://test:20',
+            'http://host:80/path',
+        ):
+            with self.assertRaises(ValueError):
+                model_proxy.proxyAddress(value)
+        with (
+            patch.object(model_proxy.cfg, 'model_download_proxy', ''),
+            patch.object(
+                model_proxy.requests.utils,
+                'get_environ_proxies',
+                return_value={'https': 'http://u:secret@host:80'},
+            ),
+        ):
+            proxy = model_proxy.modelProxy('https://pypi.org/')
+            self.assertEqual(model_proxy.proxyLabel(proxy), 'http://host:80')
+
+    def test_socks_https_pool_keeps_destination_ssl_context(self) -> None:
+        script = """
+import ensurepip
+import ssl
+import sys
+from pathlib import Path
+wheel = next((Path(ensurepip.__file__).parent / '_bundled').glob('pip-*.whl'))
+sys.path.insert(0, str(wheel))
+sys.path.append(sys.argv[1])
+from core.model_pip import configureSocks
+from pip._internal.network.session import HTTPAdapter
+configureSocks()
+context = ssl.create_default_context()
+adapter = HTTPAdapter(ssl_context=context)
+manager = adapter.proxy_manager_for('socks5h://127.0.0.1:1080', proxy_ssl_context=context)
+pool = manager.connection_from_url('https://pypi.org/')
+assert pool.conn_kw['ssl_context'] is context
+assert 'proxy_ssl_context' not in pool.conn_kw
+"""
+        subprocess.run(
+            [
+                sys.executable,
+                '-I',
+                '-B',
+                '-c',
+                script,
+                str(Path(__file__).resolve().parents[1] / 'src'),
+            ],
+            check=True,
+            timeout=30,
+        )
 
 
 if __name__ == '__main__':

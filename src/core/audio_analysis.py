@@ -37,9 +37,7 @@ class SpectrumAnalyzer:
             self._window = np.hanning(size)
             self._input = np.empty(size, dtype=np.float64)
         if size_changed or sample_rate != self._sample_rate:
-            from scipy.fft import rfftfreq
-
-            self._frequencies = rfftfreq(size, 1.0 / sample_rate)
+            self._frequencies = np.fft.rfftfreq(size, 1.0 / sample_rate)
             self._frequencies.flags.writeable = False
             self._sample_rate = sample_rate
 
@@ -58,8 +56,6 @@ class SpectrumAnalyzer:
             self._write_index = (index + count) % size
             self._count = min(size, self._count + count)
 
-        from scipy.fft import rfft
-
         index = self._write_index
         first = size - index
         np.multiply(
@@ -69,5 +65,5 @@ class SpectrumAnalyzer:
             np.multiply(
                 self._history[:index], self._window[first:], out=self._input[first:]
             )
-        magnitudes = np.abs(rfft(self._input, overwrite_x=True))
+        magnitudes = np.abs(np.fft.rfft(self._input))
         return self._frequencies, magnitudes

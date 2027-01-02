@@ -1,9 +1,34 @@
 from functools import lru_cache
 import threading
+from typing import override
 
-from PySide6.QtWidgets import QLayout, QListWidget, QWidget
+from PySide6.QtCore import QEvent, QObject, Qt
+from PySide6.QtGui import QKeyEvent, QMouseEvent
+from PySide6.QtWidgets import QAbstractButton, QLayout, QListWidget, QWidget
 
 _lock = threading.Lock()
+
+
+class PlaybackPressFilter(QObject):
+    @override
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:
+        if event.type() not in (QEvent.Type.MouseButtonPress, QEvent.Type.KeyPress):
+            return False
+        if not isinstance(obj, QAbstractButton) or not obj.isEnabled():
+            return False
+        if isinstance(event, QMouseEvent):
+            if event.button() != Qt.MouseButton.LeftButton or not obj.hitButton(
+                event.position().toPoint()
+            ):
+                return False
+            obj.isPressed = True
+        elif not isinstance(event, QKeyEvent) or event.key() != Qt.Key.Key_Space:
+            return False
+        event.accept()
+        if not obj.isDown():
+            obj.setDown(True)
+            obj.pressed.emit()
+        return True
 
 
 def removeWidgets(layout: QLayout) -> None:

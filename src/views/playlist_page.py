@@ -16,7 +16,7 @@ from core.i18n import bindText, tr
 from core.icons import bindIcon
 from core.models import SongStorable
 from services.events import Events, event_bus
-from views.song_card import DummyCard, PlaylistSongCard
+from views.song_card import DummyCard, PlaylistSongCard, _SongCardItem
 from views.song_list import SongListWidget
 
 if TYPE_CHECKING:
@@ -50,7 +50,7 @@ class PlaylistPage(QWidget):
 
         self.lst_interface = QWidget()
         self.lst_layout = QVBoxLayout()
-        self.lst = SongListWidget(self._createSongCard)
+        self.lst = SongListWidget(self._bindSongCard)
         self.lst_layout.addWidget(self.lst)
 
         btn_layout = QHBoxLayout()
@@ -158,7 +158,12 @@ class PlaylistPage(QWidget):
             parent=self._mwindow,
         )
 
-    def _createSongCard(self, song: SongStorable) -> PlaylistSongCard:
+    def _bindSongCard(
+        self, song: SongStorable, card: _SongCardItem | None
+    ) -> _SongCardItem:
+        if card is not None:
+            card.setSong(song)
+            return card
         card = PlaylistSongCard(
             song,
             self._dp,

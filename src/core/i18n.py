@@ -1409,6 +1409,56 @@ TRANSLATIONS: dict[str, list[str]] = {
         'The runtime or selected model is not installed yet.',
         '运行时或所选模型尚未安装。',
     ],
+    'setting_page.install_waiting': [
+        'Waiting for another installation · {percent}%',
+        '正在排队，等待其他安装完成 · {percent}%',
+    ],
+    'setting_page.install_queue_timeout': [
+        'Another installation is still running. Retry after it finishes.',
+        '排队已超过 5 分钟。请等其他安装完成后重试。',
+    ],
+    'setting_page.install_silent': [
+        'No new progress for 30 seconds. Check the last step and network or disk activity.',
+        '已连续 30 秒没有新进度。请查看上一步，并检查网络或磁盘是否仍有活动。',
+    ],
+    'setting_page.install_pip_timeout': [
+        'No pip output for 5 minutes. Check the network and free disk space, then retry.',
+        '依赖安装连续 5 分钟没有新输出，已停止。请检查网络和磁盘空间后重试。',
+    ],
+    'setting_page.install_pip_limit': [
+        'Dependency installation exceeded one hour. Please retry.',
+        '依赖安装已超过一小时，请重试。',
+    ],
+    'setting_page.model_proxy': ['Model download proxy', '模型下载代理'],
+    'setting_page.model_proxy_description': [
+        'Only for ONNX Runtime, Whisper, Beat This and their dependencies. For Shadowsocks, select SOCKS5 and enter the local listening address and port.',
+        '仅用于 ONNX Runtime、Whisper、Beat This 和相关依赖。使用 Shadowsocks 时，选择 SOCKS5 并填写本地监听地址和端口。',
+    ],
+    'setting_page.proxy_auto': ['System (automatic)', '跟随系统（自动）'],
+    'setting_page.proxy_test': ['Test connection', '测试连接'],
+    'setting_page.proxy_testing': [
+        'Testing PyPI and Hugging Face…',
+        '正在测试 PyPI、依赖文件站和 Hugging Face…',
+    ],
+    'setting_page.proxy_direct': ['Direct', '直连'],
+    'setting_page.proxy_result': ['{result}', '{result}'],
+    'setting_page.proxy_auto_hint': [
+        'If the test shows Direct, select the local proxy manually.',
+        '如果测试显示直连，可以手动选择本地代理。',
+    ],
+    'setting_page.proxy_manual_hint': [
+        'Use the local port shown in your proxy app. Test before installing.',
+        '端口以代理软件显示的本地端口为准。建议先测试连接，再安装。',
+    ],
+    'setting_page.proxy_invalid': [
+        'Enter a host and port, e.g. 127.0.0.1:1080. Do not enter passwords.',
+        '请填写地址和端口，例如 127.0.0.1:1080，不要填写密码。',
+    ],
+    'setting_page.transfer_file': ['Current file', '当前文件进度'],
+    'setting_page.transfer_speed': ['Average speed', '平均下载速度'],
+    'setting_page.transfer_eta': ['File ETA', '本文件预计剩余'],
+    'setting_page.transfer_elapsed': ['Elapsed {duration}', '已用时 {duration}'],
+    'setting_page.transfer_start': ['Downloading {filename}', '开始下载 {filename}'],
     'setting_page.whisper_install': ['Install runtime and model', '安装运行时和模型'],
     'setting_page.whisper_installing': ['Installing…', '正在安装…'],
     'setting_page.whisper_installed': ['Installed', '已安装'],

@@ -79,19 +79,23 @@ class GrowingReader(io.RawIOBase):
     def __init__(self, path: Path) -> None:
         super().__init__()
         self.path = path
-        self._writer = open(path, 'wb')
-        self._reader = open(path, 'rb')
         self._condition = threading.Condition()
         self._size = 0
         self._complete = False
         self._aborted = False
         self._position = 0
+        try:
+            self._writer = open(path, 'wb')
+            self._reader = open(path, 'rb')
+        except OSError:
+            self.close()
+            raise
 
     def readable(self) -> bool:
         return True
 
     def seekable(self) -> bool:
-        return True
+        return self._complete
 
     def write(self, data: bytes) -> int:
         if not data:

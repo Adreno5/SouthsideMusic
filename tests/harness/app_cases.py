@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-import time
 import base64
 import asyncio
 import json
 import sys
 import threading
+import time
 import unittest
 from collections.abc import Callable
 from pathlib import Path
@@ -61,6 +61,419 @@ def snapshotState(ctx: Any) -> dict[str, Any]:
 
 
 def performAction(ctx: Any, operation: str, data: dict[str, Any], backend: Any) -> Any:
+    if operation == 'audio_latency':
+        from collections.abc import Iterator
+
+        import numpy as np
+        import requests
+        from PySide6.QtCore import QEventLoop
+
+        manager = ctx.playing_manager
+        player = ctx.player
+        controls = ctx.main_window.controller
+        songs = backend.songs[:3]
+        for song in songs:
+            song.loggedin_when_download = backend.loggedIn()
+            song.viptype_when_download = int(backend.getUserVipType())
+            song.loaded_loudness_gain = True
+            song.loudness_gain = 1.0
+            song.target_lufs = ctx.config.target_lufs
+        manager.setPlaylist(songs)
+        original = player._renderAudio
+        results = []
+        started = 0
+        first = 0
+        remaining = 0
+        initial_block = np.empty(0)
+        target = None
+        sequence = 0
+        buffered_ms = 0.0
+        request_ns = 0
+        send = requests.Session.send
+        loop = QEventLoop()
+
+        def runFor(milliseconds: int) -> None:
+            QTimer.singleShot(milliseconds, loop.quit)
+            loop.exec()
+
+        def timedSend(
+            session: requests.Session, request: requests.PreparedRequest, **kwargs: Any
+        ) -> requests.Response:
+            nonlocal request_ns
+            if (
+                action != 'stream'
+                or not str(request.url).endswith('/track-2.flac')
+                or not kwargs.get('stream')
+                or not started
+                or first
+            ):
+                return send(session, request, **kwargs)
+            trigger = started
+            begin = time.perf_counter_ns()
+            response = send(session, request, **kwargs)
+            if trigger == started and not first:
+                request_ns += time.perf_counter_ns() - begin
+            original_chunks = response.iter_content
+
+            def chunks(chunk_size: int) -> Iterator[bytes]:
+                nonlocal request_ns
+                iterator = original_chunks(chunk_size=chunk_size)
+                begin = time.perf_counter_ns()
+                chunk = next(iterator, b'')
+                if trigger == started and not first:
+                    request_ns += time.perf_counter_ns() - begin
+                yield chunk
+                yield from iterator
+
+            response.iter_content = chunks
+            return response
+
+        def render(out: np.ndarray, frames: int, info: Any, status: Any) -> None:
+            nonlocal first, remaining, buffered_ms, initial_block
+            try:
+                original(out, frames, info, status)
+            finally:
+                if (
+                    started
+                    and not first
+                    and manager.current_song is target
+                    and (action == 'resume' or manager._play_seq != sequence)
+                    and np.any(out)
+                ):
+                    first = time.perf_counter_ns()
+                    initial_block = out[:, 0].copy()
+                    buffered_ms = (info.outputBufferDacTime - info.currentTime) * 1000
+                    if data.get('tones'):
+                        remaining = int(player.sample_rate * 0.015)
+                keep = min(remaining, frames)
+                if keep:
+                    out[:keep] *= 0.00001
+                    np.clip(out[:keep], -0.0000025, 0.0000025, out=out[:keep])
+                out[keep:] = 0
+                remaining -= keep
+
+        player._renderAudio = render
+        requests.Session.send = timedSend
+        try:
+            for action in data['actions']:
+                if action == 'resume':
+                    QTest.mouseClick(controls.play_pausebtn, Qt.MouseButton.LeftButton)
+                    waitUntil(lambda: player.is_paused, 'pause')
+                    runFor(180)
+                if action == 'preloaded':
+                    waitUntil(lambda: manager.next_song_audio is not None, 'preload')
+                if action == 'stream':
+                    manager.clearPreload()
+                    songs[2].content_cache_hash = ''
+                    songs[2].image_cache_hash = ''
+                target_index = {'preloaded': 1, 'stream': 2}.get(action, 0)
+                target = songs[target_index]
+                sequence = manager._play_seq
+                first = 0
+                request_ns = 0
+                started = time.perf_counter_ns()
+                button = None
+                if action in ('cold', 'stream'):
+                    manager.playSongAtIndex(0 if action == 'cold' else 2)
+                elif action == 'resume':
+                    QTest.keyPress(ctx.main_window, Qt.Key.Key_Space)
+                else:
+                    button = {
+                        'start': controls.play_pausebtn,
+                        'preloaded': controls.next_btn,
+                        'previous': controls.last_btn,
+                    }[action]
+                    QTest.mousePress(button, Qt.MouseButton.LeftButton)
+                returned = time.perf_counter_ns()
+                runFor(150)
+                if button is not None:
+                    QTest.mouseRelease(button, Qt.MouseButton.LeftButton)
+                elif action == 'resume':
+                    QTest.keyRelease(ctx.main_window, Qt.Key.Key_Space)
+                runFor(250)
+                if not first:
+                    waitUntil(lambda: bool(first), f'first nonzero PCM for {action}')
+                    runFor(160)
+                assert player.isPlaying()
+                assert manager.current_song is target
+                power = np.abs(np.fft.rfft(initial_block, n=8192))
+                frequency = float(np.argmax(power)) * player.sample_rate / 8192
+                assert abs(frequency - (target_index + 1) * 220) < 40, (
+                    action,
+                    frequency,
+                )
+                assert 0 <= request_ns <= first - started
+                assert (request_ns > 0) == (action == 'stream')
+                results.append(
+                    dict(
+                        action=action,
+                        id=manager.current_song.id,
+                        frequency=frequency,
+                        started=started,
+                        dispatch_ms=(returned - started) / 1e6,
+                        pcm_ms=(first - started) / 1e6,
+                        request_ms=request_ns / 1e6,
+                        net_pcm_ms=(first - started - request_ns) / 1e6,
+                        dac_ms=buffered_ms,
+                        latency_ms=getattr(player.stream, 'latency', 0) * 1000,
+                        device=getattr(player.stream, 'device', player._device_id),
+                        rate=player.sample_rate,
+                        loaded=player.getLoadedTime(),
+                        position=player.getPosition(),
+                        underruns=player._queue_underruns,
+                        underflows=player._output_underflows,
+                    )
+                )
+                started = 0
+            return results
+        finally:
+            requests.Session.send = send
+            player.stop(drain_stream=False)
+            if data.get('tones'):
+                player._renderAudio = lambda out, *_args: out.fill(0)
+            else:
+                player._renderAudio = original
+
+    if operation == 'ui_frames':
+        from copy import copy
+
+        import numpy as np
+        from PySide6.QtCore import QEventLoop
+        from PySide6.QtOpenGLWidgets import QOpenGLWidget
+
+        from services.events import Events, event_bus
+
+        window = ctx.main_window
+        player = window.controller
+        action = data['action']
+        if action == 'prepare':
+            for index, song in enumerate(backend.songs[:3]):
+                song.duration = 120000
+                song.loggedin_when_download = backend.loggedIn()
+                song.cacheAudio(Path(f'fixtures/long-{index}.flac').read_bytes())
+                song.cacheImage(Path(f'fixtures/cover-{index}.jpg').read_bytes())
+                song.writeLyrics(
+                    ''.join(
+                        f'[{i // 60:02}:{i % 60:02}.000]Southside music {i}\n'
+                        for i in range(120)
+                    ),
+                    ''.join(
+                        f'[{i // 60:02}:{i % 60:02}.000]南方音乐 {i}\n'
+                        for i in range(120)
+                    ),
+                    ''.join(
+                        f'[{i * 1000},1000]({i * 1000},450,0)Southside '
+                        f'({i * 1000 + 450},350,0)music ({i * 1000 + 800},200,0){i}\n'
+                        for i in range(120)
+                    ),
+                )
+            while len(backend.songs) < 1000:
+                song = copy(backend.songs[len(backend.songs) % 3])
+                song.id = str(90001 + len(backend.songs))
+                song.name = f'Harness Song {len(backend.songs) + 1}'
+                backend.songs.append(song)
+            ctx.playing_manager.setPlaylist(backend.songs.copy())
+            ctx.playing_manager.playSongAtIndex(0)
+            waitUntil(
+                lambda: (
+                    len(ctx.ymgr.parsed) >= 100
+                    and ctx.player.getPosition() > 0.5
+                    and ctx.player.getLength() > 110
+                ),
+                'word lyrics and long audio',
+            )
+            return [
+                window.width(),
+                window.height(),
+                ctx.events_service.refresh_rate,
+                ctx.app.platformName(),
+                player.isValid(),
+                ctx.player.getLength(),
+                len(ctx.playing_manager.playlist),
+            ]
+
+        buttons = {
+            'settings': window.settings_btn,
+            'next': player.next_btn,
+            'home': window.home_button,
+            'expand': player,
+            'next_expanded': player.next_btn,
+            'previous_expanded': player.last_btn,
+            'rapid_switch': player.last_btn,
+            'pause': player.play_pausebtn,
+            'collapse': player,
+            'queue': player.playlist_btn,
+            'queue_close': player.playlist_btn,
+        }
+        target = buttons.get(action)
+        queue = ctx.playlist_page.lst
+        if action == 'queue_select':
+            target = queue.itemWidget(queue.item(997))
+            assert target is not None
+        elif action == 'search_select':
+            target = ctx.search_page.cards[0].playbtn
+        if target is not None:
+            assert target.isVisible() and target.isEnabled()
+        manager = ctx.playing_manager
+        previous = manager.current_song
+        render_audio = ctx.player._renderAudio
+        underruns = ctx.player._queue_underruns
+        underflows = ctx.player._output_underflows
+        presses: dict[int, tuple[int, int]] = {}
+        samples: dict[int, tuple[int, np.ndarray]] = {}
+
+        def measureAudio(out: np.ndarray, frames: int, info: Any, status: Any) -> None:
+            render_audio(out, frames, info, status)
+            seq = manager._play_seq
+            if (
+                seq in presses
+                and seq not in samples
+                and manager.current_song is manager.playlist[presses[seq][1]]
+                and np.any(out)
+            ):
+                samples[seq] = time.perf_counter_ns(), out[:, 0].copy()
+
+        def switch(delta: int) -> None:
+            index = manager.current_index + delta
+            presses[manager._play_seq + 1] = time.perf_counter_ns(), index
+            button = player.next_btn if delta == 1 else player.last_btn
+            QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+
+        ctx.player._renderAudio = measureAudio
+        timestamps: list[int] = []
+        swaps: list[int] = []
+        display: list[tuple[int, float, float]] = []
+        loop = QEventLoop()
+        timer = QTimer()
+        timer.setSingleShot(True)
+        timer.timeout.connect(loop.quit)
+        timer.start(60000)
+        count = 1000
+
+        def screenChanged() -> None:
+            screen = window.screen()
+            display.append((
+                len(timestamps),
+                screen.refreshRate(),
+                screen.devicePixelRatio(),
+            ))
+
+        def swap() -> None:
+            if swaps and len(swaps) <= count:
+                swaps.append(time.perf_counter_ns())
+            if len(swaps) > count and len(timestamps) > count:
+                loop.quit()
+
+        def tick(_factor: float) -> None:
+            if len(timestamps) <= count:
+                timestamps.append(time.perf_counter_ns())
+            player.update()
+            if len(timestamps) == 1:
+                swaps.append(timestamps[-1])
+                if action == 'search':
+                    ctx.setting_page.search_input.setText('音')
+                elif action == 'clear':
+                    ctx.setting_page.search_input.clear()
+                elif action == 'queue_scroll':
+                    queue.scrollToBottom()
+                elif action == 'music_search':
+                    window.search_input.setText('Harness')
+                    QTest.keyClick(window.search_input, Qt.Key.Key_Return)
+                elif action in ('queue_select', 'search_select'):
+                    presses[manager._play_seq + 1] = (
+                        time.perf_counter_ns(),
+                        997 if action == 'queue_select' else 0,
+                    )
+                    QTest.mouseClick(target, Qt.MouseButton.LeftButton)
+                elif action == 'resume':
+                    presses[manager._play_seq] = (
+                        time.perf_counter_ns(),
+                        manager.current_index,
+                    )
+                    QTest.keyClick(window, Qt.Key.Key_Space)
+                elif action == 'rapid_switch':
+                    switch(-1)
+                    QTimer.singleShot(65, lambda: switch(1))
+                    QTimer.singleShot(130, lambda: switch(1))
+                elif action in ('next', 'next_expanded', 'previous_expanded'):
+                    switch(-1 if action == 'previous_expanded' else 1)
+                else:
+                    QTest.mouseClick(target, Qt.MouseButton.LeftButton)
+            elif len(timestamps) > count and len(swaps) > count:
+                loop.quit()
+
+        screenChanged()
+        event_bus.subscribe(Events.REFRESH_RATE_CHANGED, screenChanged)
+        player.frameSwapped.connect(swap)
+        event_bus.subscribe(Events.REPAINT, tick)
+        try:
+            loop.exec()
+        finally:
+            event_bus.unsubscribe(Events.REFRESH_RATE_CHANGED, screenChanged)
+            event_bus.unsubscribe(Events.REPAINT, tick)
+            player.frameSwapped.disconnect(swap)
+            ctx.player._renderAudio = render_audio
+        assert len(timestamps) == len(swaps) == count + 1, (len(timestamps), len(swaps))
+        assert ctx.player.isPlaying() == (action != 'pause')
+        if action in ('next', 'next_expanded', 'previous_expanded', 'rapid_switch'):
+            direction = -1 if action == 'previous_expanded' else 1
+            assert (
+                ctx.playing_manager.current_song
+                is backend.songs[backend.songs.index(previous) + direction]
+            )
+            assert (
+                ctx.playing_page._cover_image is not None
+                and len(ctx.ymgr.parsed) >= 100
+            )
+            assert not player.cover_label.findChildren(QOpenGLWidget)
+        elif action in ('queue_select', 'search_select'):
+            assert (
+                manager.current_song
+                is backend.songs[997 if action == 'queue_select' else 0]
+            )
+        else:
+            assert ctx.playing_manager.current_song is previous
+        if action in ('expand', 'collapse'):
+            assert not window.dp_animating
+            assert ctx.playing_page.isVisible() == (action == 'expand')
+            if action == 'expand':
+                assert ctx.playing_page.viewer.isValid()
+        elif action in ('queue', 'queue_close'):
+            assert ctx.playlist_page.isVisible() == (action == 'queue')
+        elif action == 'queue_scroll':
+            assert queue.itemWidget(queue.item(999)) is not None
+        elif action == 'music_search':
+            assert ctx.search_page.isVisible() and not ctx.search_page.searching
+            assert len(ctx.search_page.cards) == 30
+            assert not ctx.search_page.cards[0].img_label.pixmap().isNull()
+        elif action in ('settings', 'home'):
+            assert (
+                ctx.setting_page if action == 'settings' else ctx.home_page
+            ).isVisible()
+        elif action in ('search', 'clear'):
+            assert bool(ctx.setting_page.search_input.text()) == (action == 'search')
+        assert samples.keys() == presses.keys(), (action, presses, samples.keys())
+        latencies = []
+        for seq, (start, index) in presses.items():
+            timestamp, block = samples[seq]
+            frequency = (
+                np.argmax(abs(np.fft.rfft(block, n=8192)))
+                * ctx.player.sample_rate
+                / 8192
+            )
+            assert abs(frequency - 220 * (1 + index % 3)) < 40, (index, frequency)
+            latencies.append((timestamp - start) / 1e6)
+        return {
+            'frames': [b - a for a, b in zip(timestamps, timestamps[1:])],
+            'swaps': [b - a for a, b in zip(swaps, swaps[1:])],
+            'pcm_ms': latencies,
+            'display': display,
+            'underruns': ctx.player._queue_underruns - underruns,
+            'underflows': ctx.player._output_underflows - underflows,
+            'position': ctx.player.getPosition(),
+            'song': ctx.playing_manager.current_song.id,
+        }
+
     if operation == 'performance':
         from core.frame_profiler import frame_profiler
         from views.performances import PerformanceOverlay

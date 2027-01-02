@@ -294,6 +294,19 @@ class RediscoveryTests(unittest.TestCase):
         self.assertEqual(page.song_viewer.count(), 40)
         self.assertFalse(page._load_timer.isActive())
 
+    def test_returning_to_page_resumes_interrupted_batch(self) -> None:
+        page = self.page([self.song(i) for i in range(95)])
+        page.window().show()
+        self.app.processEvents()
+        with patch('views.rediscovery_page.time.perf_counter', side_effect=[0, 1]):
+            page._appendSongBatch()
+        self.assertEqual(page.song_viewer.count(), 41)
+        page.hide()
+        self.assertFalse(page._load_timer.isActive())
+        page.show()
+        self.assertTrue(page._load_timer.isActive())
+        self.waitCount(page, 80)
+
     def test_favorites_only_has_a_compact_button_for_the_open_folder(self) -> None:
         songs = [self.song(i) for i in range(3)]
         ctx = cast(

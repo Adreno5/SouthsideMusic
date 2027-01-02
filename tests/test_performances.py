@@ -176,7 +176,6 @@ class PerformanceOverlayTests(unittest.TestCase):
         self.ctx.player.samples = np.zeros((8192, 2), dtype=np.float32)
         self.ctx.playing_manager = QObject()
         self.ctx.playing_manager.current_song_audio = None
-        self.ctx.playing_manager._stream_processes = set()
         self.window = QWidget()
         self.window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
         self.window.resize(1000, 800)
@@ -480,11 +479,6 @@ class PerformanceOverlayTests(unittest.TestCase):
         self.ctx.playing_manager._ft_worker = SimpleNamespace(
             _process=SimpleNamespace(pid=234)
         )
-        running = Mock(pid=345)
-        running.poll.return_value = None
-        stopped = Mock(pid=456)
-        stopped.poll.return_value = 0
-        self.ctx.playing_manager._stream_processes = {running, stopped}
         with patch(
             'views.performances.lyricVideoExportDebugProcessPids', return_value={}
         ):
@@ -495,7 +489,6 @@ class PerformanceOverlayTests(unittest.TestCase):
                 'main': os.getpid(),
                 'ws json sender': 123,
                 'ffmpeg decode': 234,
-                'ffmpeg stream 345': 345,
             },
         )
 

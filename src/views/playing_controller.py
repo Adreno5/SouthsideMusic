@@ -28,6 +28,7 @@ from PySide6.QtGui import (
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtWidgets import (
     QHBoxLayout,
+    QLabel,
     QSizePolicy,
     QSpacerItem,
     QVBoxLayout,
@@ -49,12 +50,11 @@ from core.i18n import tr
 from core.icons import bindIcon
 from core.lyrics import LRCLyricParser, LyricInfo, YRCLyricInfo, YRCLyricParser
 from core.models import SongStorable
-from core.qt_utils import toQtInt
+from core.qt_utils import PlaybackPressFilter, toQtInt
 from core.smooth import EaseInOutTimer, EaseOutTimer
 from core.time_format import float2time
 from core.ws_server import QObjectHandler
 from services.events import Events, event_bus
-from views.image_label import SImageLabel
 from views.setting_page import SettingPage
 from views.scroll_label import ScrollingLabel
 from views.translation_handler import TranslationHandler
@@ -325,7 +325,7 @@ class PlayingController(QOpenGLWidget):
         self._fft_display_thread.start()
         self._fftDisplayReady.connect(self._applyFFTDisplay)
 
-        self.cover_label = SImageLabel()
+        self.cover_label = QLabel()
         self.cover_label.setFixedWidth(52)
         self._cover_image: QImage | None = None
         self.song_title_label = ScrollingLabel()
@@ -365,11 +365,13 @@ class PlayingController(QOpenGLWidget):
         self.play_pausebtn.setIconSize(QSize(30, 30))
         self.next_btn.setIconSize(QSize(30, 30))
         self.playlist_btn.setIconSize(QSize(30, 30))
-        self.play_pausebtn.clicked.connect(self.toggle)
+        for button in (self.last_btn, self.play_pausebtn, self.next_btn):
+            button.installEventFilter(PlaybackPressFilter(button))
+        self.play_pausebtn.pressed.connect(self.toggle)
         self.playlist_btn.clicked.connect(self.onTogglePlaylist)
 
-        self.next_btn.clicked.connect(lambda: event_bus.emit(Events.PLAY_NEXT))
-        self.last_btn.clicked.connect(lambda: event_bus.emit(Events.PLAY_LAST))
+        self.next_btn.pressed.connect(lambda: event_bus.emit(Events.PLAY_NEXT))
+        self.last_btn.pressed.connect(lambda: event_bus.emit(Events.PLAY_LAST))
 
         global_layout.addWidget(self.cover_label)
         global_layout.addWidget(self.middle_widget)

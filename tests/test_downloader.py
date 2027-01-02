@@ -105,6 +105,7 @@ class DownloaderTests(unittest.TestCase):
         destination = Path(self.temp.name) / 'model.bin'
         progress: list[float] = []
         get = rangedGet(payload, calls)
+        details: list[downloader.DownloadDetail] = []
         with (
             patch.object(downloader.requests, 'get', side_effect=get),
             patch.object(downloader.cfg, 'download_concurrent_threads', 4),
@@ -115,7 +116,11 @@ class DownloaderTests(unittest.TestCase):
                 progress.append,
                 sha256=hashlib.sha256(payload).hexdigest(),
                 size=len(payload),
+                detail=details.append,
             )
+        self.assertEqual(details[0].received, 0)
+        self.assertEqual(details[-2].received, len(payload))
+        self.assertIn('SHA256', details[-1].text)
         self.assertEqual(destination.read_bytes(), payload)
         self.assertEqual(progress[-1], 1.0)
         rangeCalls = [call for call in calls if call is not None]
@@ -139,14 +144,21 @@ class DownloaderTests(unittest.TestCase):
         calls: list[str | None] = []
         destination = Path(self.temp.name) / 'model.bin'
         get = rangedGet(payload, calls, rejectRanges=True)
+        routes = {'https': 'socks5h://127.0.0.1:1080'}
+
+        def proxied(url: str, **kwargs: Any) -> FakeResponse:
+            self.assertEqual(kwargs.pop('proxies'), routes)
+            return get(url, **kwargs)
+
         with (
-            patch.object(downloader.requests, 'get', side_effect=get),
+            patch.object(downloader.requests, 'get', side_effect=proxied),
             patch.object(downloader.cfg, 'download_concurrent_threads', 4),
         ):
             downloader.downloadFile(
                 'https://example.com/model.bin',
                 destination,
                 sha256=hashlib.sha256(payload).hexdigest(),
+                proxies=routes,
                 size=len(payload),
             )
         self.assertEqual(destination.read_bytes(), payload)

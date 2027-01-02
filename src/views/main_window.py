@@ -86,7 +86,7 @@ class MainWindow(FluentWindowBase):
         self._ws_server = ctx.ws_server
         self._ws_handler = ctx.ws_handler
         self._launchwindow = ctx.launch_window
-        self._loading_song: bool = False
+        self._loading_song = 0
         self._stp = ctx.setting_page
         self._plp = ctx.playlist_page
         self.song_theme: QColor | None = None
@@ -218,9 +218,6 @@ class MainWindow(FluentWindowBase):
 
         QTimer.singleShot(1750, ctx.ws_server.start)
 
-        if self.ctx.dependences_available:
-            self.show()
-
         self.setMinimumSize(ctx.app.primaryScreen().size() * 0.4)
 
         if cfg.window_width == 0 and cfg.window_height == 0:
@@ -268,6 +265,8 @@ class MainWindow(FluentWindowBase):
             self.setDebugMode(True)
 
         self.setMouseTracking(True)
+        if self.ctx.dependences_available:
+            self.show()
 
         event_bus.subscribe(Events.START_INTER_LOADING, self.onStartInterLoading)
         event_bus.subscribe(Events.STOP_INTER_LOADING, self.onStopInterLoading)
@@ -848,7 +847,8 @@ class MainWindow(FluentWindowBase):
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         if event.key() == Qt.Key.Key_Space:
-            self.controller.toggle()
+            if not event.isAutoRepeat():
+                self.controller.toggle()
             event.accept()
         elif event.key() == Qt.Key.Key_F3 and cfg.debug_mode:
             self.setDebugMode(True)

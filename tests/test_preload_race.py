@@ -16,9 +16,13 @@ from PySide6.QtWidgets import QApplication
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 
 from core.config import cfg
+from core.audio.decoder import AudioDecodeError, PreparedAudioBuffer
+from core.audio_decode import FileAudioSegment
 from core.crossfade import CrossFadeInfo
 from core.models import ArtistInfo, SongInfo, SongStorable
+from core.pcm_buffer import PcmBuffer
 from core.playing_manager import AudioSegment_, PlayingManager, PlaySelection
+from services.events import Events
 
 
 class PreloadRaceTests(unittest.TestCase):
@@ -119,6 +123,142 @@ class PreloadRaceTests(unittest.TestCase):
             raise TimeoutError('Loudness calculation was not released')
         return 0.5
 
+    def testLocalPlaybackPublishesOnceBeforeDecodeFinishes(self) -> None:
+        manager = self.manager
+        manager.ctx.main_window = SimpleNamespace(_loading_song=0)
+        manager.ctx.player = Mock(mix_rate=None, is_paused=False)
+        manager.ctx.player.getLength.return_value = 1.0
+        manager._startLyricSong = Mock()
+        manager._finishPlaybackLoad = Mock()
+        manager._loadPlaybackImageAsync = Mock()
+        manager._compute_gain_async = Mock()
+        self.cached.return_value = None
+        samples = PcmBuffer.fromSamples(np.ones((1200, 2), dtype=np.float32))
+        track = PreparedAudioBuffer(samples, 8000, 2)
+
+        def decode(
+            path: Path,
+            rate: int | None,
+            progress: Callable[[PreparedAudioBuffer], bool],
+        ) -> PreparedAudioBuffer:
+            self.assertEqual(manager.ctx.main_window._loading_song, 1)
+            self.assertTrue(progress(track))
+            manager.ctx.player.startPrepared.assert_called_once()
+            manager._finishPlaybackLoad.assert_not_called()
+            self._applyTasks()
+            manager._finishPlaybackLoad.assert_called_once()
+            self.assertIsNone(manager.current_song_audio)
+            samples.append(np.zeros((6800, 2), dtype=np.float32))
+            return track
+
+        def run(
+            fn: Callable[[], None], args: tuple, parent: Any, done: Callable[[], None]
+        ) -> None:
+            fn()
+            self._applyTasks()
+            done()
+
+        with (
+            patch('core.playing_manager.event_bus.emit'),
+            patch('core.playing_manager.asyncTask', side_effect=run),
+            patch('core.playing_manager.decodeTrack', side_effect=decode),
+        ):
+            manager.playSongAtIndex(1)
+        manager._finishPlaybackLoad.assert_called_once()
+        manager.ctx.player.finishGrowingStream.assert_called_once()
+        self.assertIs(manager.current_song_audio.prepared_pcm, samples)
+        manager._compute_gain_async.assert_called_once()
+        self.assertEqual(manager.ctx.main_window._loading_song, 0)
+
+    def testSupersededPlaybackLeavesCleanupBlockedUntilNewDecodeCompletes(self) -> None:
+        manager = self.manager
+        manager.ctx.main_window = SimpleNamespace(_loading_song=0)
+        manager.ctx.player = Mock(mix_rate=None)
+        manager._startLyricSong = Mock()
+        with (
+            patch('core.playing_manager.event_bus.emit'),
+            patch('core.playing_manager.asyncTask') as run,
+        ):
+            manager.playSongAtIndex(1)
+            manager.playSongAtIndex(0)
+            manager._play_seq += 1
+            first, second = run.call_args_list
+            first.args[-1]()
+            self.assertTrue(manager.ctx.main_window._loading_song)
+            second.args[-1]()
+            self.assertFalse(manager.ctx.main_window._loading_song)
+
+    def testDecodeFailureAfterPublishingDoesNotReplacePlayingBuffer(self) -> None:
+        self.cached.return_value = None
+
+        def fail(
+            path: Path,
+            rate: int | None,
+            progress: Callable[[PreparedAudioBuffer], bool],
+        ) -> None:
+            samples = PcmBuffer.fromSamples(np.ones((1200, 2), dtype=np.float32))
+            progress(PreparedAudioBuffer(samples, 8000, 2))
+            raise AudioDecodeError('invalid tail')
+
+        with (
+            patch('core.playing_manager.decodeTrack', side_effect=fail),
+            patch('core.playing_manager.decodeAudioWithSidecar') as fallback,
+            self.assertRaises(AudioDecodeError),
+        ):
+            self.manager._loadStorableAudio(
+                self.song, Path('tone.flac'), lambda _: True
+            )
+        fallback.assert_not_called()
+
+    def testResumeSchedulesOnlyOnePreload(self) -> None:
+        self.manager.ctx.player = Mock()
+        self.manager.preloadNextSong = Mock()
+        self.manager._onPlayStateChanged(False)
+        self.manager.preloadNextSong.assert_not_called()
+        self.manager._onPlayStateChanged(True)
+        self.manager._onPlayStateChanged(True)
+        self.manager.preloadNextSong.assert_called_once()
+
+    def testGrowingTrackReportsDurationSeparatelyFromLoadedTime(self) -> None:
+        self.manager.total_length = 180.0
+        self.manager.ctx.player = SimpleNamespace(
+            _growing_file_path=Path('stream.part'),
+            getLength=lambda: 0.1,
+            getLoadedTime=lambda: 0.1,
+        )
+        self.assertEqual(self.manager.getDisplayLength(), 180.0)
+        self.assertEqual(self.manager.getDisplayLoadedTime(), 0.1)
+
+    def testCoverDownloadCannotRestartItselfOrPublishToNewTrack(self) -> None:
+        manager = self.manager
+        manager._downloadStorableMissingAssets = Mock()
+        manager._loadPlaybackImage = Mock()
+        with (
+            patch.object(SongStorable, 'imageCached', return_value=False),
+            patch('core.playing_manager.asyncTask') as load,
+        ):
+            manager._loadPlaybackImageAsync(self.song, manager._play_seq)
+            done = manager._downloadStorableMissingAssets.call_args.args[-1]
+            manager._play_seq += 1
+            done(True)
+            manager._downloadStorableMissingAssets.assert_called_once()
+            load.assert_not_called()
+
+    def testMissingCoverCompletesLoadingForCurrentTrackOnly(self) -> None:
+        manager = self.manager
+        manager._downloadStorableMissingAssets = Mock()
+        with (
+            patch.object(SongStorable, 'imageCached', return_value=False),
+            patch('core.playing_manager.event_bus.emit') as emit,
+        ):
+            manager._loadPlaybackImageAsync(self.song, manager._play_seq)
+            done = manager._downloadStorableMissingAssets.call_args.args[-1]
+            done(False)
+            emit.assert_called_once_with(Events.PLAYBACK_IMAGE_LOADED, self.song, b'')
+            manager._play_seq += 1
+            done(False)
+            emit.assert_called_once()
+
     def testCancelDuringLoudnessDoesNotRaiseOrPublishStaleAudio(self) -> None:
         self.manager._computeLoudnessGain.side_effect = self._blockedGain
         self.manager.preloadNextSong()
@@ -161,6 +301,27 @@ class PreloadRaceTests(unittest.TestCase):
         self.assertIsNone(self.manager._next_song_buffer)
         self.assertEqual(self.queued, [])
 
+    def testManualNextUsesAlreadyPreparedSelection(self) -> None:
+        self.manager.preloadNextSong()
+        self._joinWorkers()
+        self._applyTasks()
+        self.manager.playStorable = Mock()
+        self.manager.playNext(True)
+        self.assertEqual(self.manager.current_index, 1)
+        self.manager.playStorable.assert_called_once_with(
+            self.next_song, preloaded_audio=self.audio
+        )
+
+    def testManualNextSkipsRepeatOnePreload(self) -> None:
+        cfg.play_method = 'Repeat one'
+        self.manager.preloadNextSong()
+        self._joinWorkers()
+        self._applyTasks()
+        self.manager.playStorable = Mock()
+        self.manager.playNext(True)
+        self.assertEqual(self.manager.current_index, 1)
+        self.manager.playStorable.assert_called_once_with(self.next_song)
+
     def testCurrentAudioArrivingDuringLoudnessIsUsedForCrossfade(self) -> None:
         self.manager.current_song_audio = None
         self.manager._computeLoudnessGain.side_effect = self._blockedGain
@@ -179,7 +340,10 @@ class PreloadRaceTests(unittest.TestCase):
         self.manager.current_song_audio = None
         self.manager.preloadNextSong()
         self._joinWorkers()
-        self.manager._stream_analysis_tail = np.full((8000, 2), 0.25, np.float32)
+        samples = PcmBuffer.fromSamples(np.full((8000, 2), 0.25, np.float32))
+        self.manager.current_song_audio = FileAudioSegment(
+            samples, len(samples), 4, 8000, 2
+        )
         fn, args = self.tasks.get_nowait()
         fn(*args)
         self._joinWorkers()
@@ -212,7 +376,7 @@ class PreloadRaceTests(unittest.TestCase):
         fn, args = self.tasks.get_nowait()
         fn(*args)
         self.assertEqual(self.queued, [])
-        self.manager._stream_analysis_tail = np.full((8000, 2), 0.25, np.float32)
+        self.manager.current_song_audio = self.audio
         player._growing_file_path = None
         self.manager._queueStreamCrossfade(self.manager.next_song_selection)
         self._joinWorkers()
@@ -221,6 +385,7 @@ class PreloadRaceTests(unittest.TestCase):
         self.assertEqual(self.queued, [self.manager.next_song_selection])
 
     def testMissingStreamTailStillQueuesNextSong(self) -> None:
+        self.manager.current_song_audio = None
         self.manager.ctx.player = SimpleNamespace(
             sample_rate=8000,
             loudness_gain=0.75,

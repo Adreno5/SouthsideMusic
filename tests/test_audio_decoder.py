@@ -8,6 +8,7 @@ import time
 import unittest
 import wave
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
@@ -19,6 +20,7 @@ from core.audio.decoder import (
     decodeTrack,
 )
 from core.audio.growing import GrowingReader, GrowingSource, StreamingDecoder
+from core.audio_decode import FileAudioSegment
 from core.loudness import Meter, getAdjustedGainFactor
 from core.pcm_buffer import PcmBuffer
 
@@ -47,6 +49,65 @@ def wavBytes(
 
 
 class AudioDecoderTests(unittest.TestCase):
+    def testFirstBlockArrivesBeforeOpeningPcmTempFile(self) -> None:
+        encoded = wavBytes(48000, 2, 2.0)
+        with patch('tempfile.TemporaryFile', wraps=tempfile.TemporaryFile) as opened:
+            first = []
+
+            def progress(track: PreparedAudioBuffer) -> bool:
+                if not first:
+                    opened.assert_not_called()
+                    first.append(track.samples[:])
+                return True
+
+            track = decodeTrack(encoded, 48000, progress)
+            opened.assert_called_once()
+            np.testing.assert_array_equal(track.samples[: len(first[0])], first[0])
+
+    def testPlaybackUsesFirstBlockAndRetainsSourceRateAndSamples(self) -> None:
+        for rate in (44100, 96000, 192000):
+            with self.subTest(rate=rate):
+                encoded = wavBytes(rate, 2, 2.0)
+                chunks = []
+
+                def progress(track: PreparedAudioBuffer) -> bool:
+                    chunks.append((track.samples, len(track.samples)))
+                    return True
+
+                track = decodeTrack(encoded, None, progress)
+                self.assertEqual(track.sample_rate, rate)
+                self.assertGreater(len(chunks), 1)
+                self.assertLessEqual(chunks[0][1], rate // 5)
+                self.assertGreater(chunks[0][1], 0)
+                self.assertIs(chunks[0][0], track.samples)
+                self.assertEqual(len(track.samples), rate * 2)
+                audio = FileAudioSegment(track.samples, len(track.samples), 4, rate, 2)
+                self.assertIs(audio.prepared_pcm, track.samples)
+                with wave.open(io.BytesIO(encoded), 'rb') as reader:
+                    original = np.frombuffer(reader.readframes(rate * 2), '<i2')
+                np.testing.assert_array_equal(
+                    np.frombuffer(audio.raw_data, '<i4'), original.astype('<i4') << 16
+                )
+
+    def testPlaybackCancellationStopsBeforeNextBlock(self) -> None:
+        chunks = []
+
+        def cancel(track: PreparedAudioBuffer) -> bool:
+            chunks.append(len(track.samples))
+            return False
+
+        with self.assertRaises(InterruptedError):
+            decodeTrack(wavBytes(48000, 1, 3.0), None, cancel)
+        self.assertEqual(len(chunks), 1)
+        self.assertLess(chunks[0], 48000)
+
+    def testPlaybackFailureDoesNotRetryDecoding(self) -> None:
+        def start(track: PreparedAudioBuffer) -> bool:
+            raise RuntimeError('device error')
+
+        with self.assertRaisesRegex(RuntimeError, 'device error'):
+            decodeTrack(wavBytes(), None, start)
+
     def testDecodeRatesAndChannelsAtFixedOutputRate(self) -> None:
         for rate in (44100, 48000, 96000, 192000):
             for channels in (1, 2):
@@ -89,6 +150,17 @@ class AudioDecoderTests(unittest.TestCase):
         growing_gain = getAdjustedGainFactor(-16, streaming)
         self.assertTrue(np.isfinite(growing_gain))
         self.assertGreater(growing_gain, 0.0)
+
+    def testGrowingReaderClosesOnOpenFailure(self) -> None:
+        for handles in ([PermissionError()], [io.BytesIO(), PermissionError()]):
+            reader = GrowingReader.__new__(GrowingReader)
+            with patch('builtins.open', side_effect=handles):
+                with self.assertRaises(PermissionError):
+                    reader.__init__(Path('unwritable.part'))
+            reader.close()
+            self.assertTrue(reader.closed)
+            if isinstance(handles[0], io.BytesIO):
+                self.assertTrue(handles[0].closed)
 
     def testGrowingSourceGrowthAndComplete(self) -> None:
         source = GrowingSource(2)

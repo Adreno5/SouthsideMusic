@@ -112,7 +112,10 @@ class EventsServices(QObject):
             return
         self.last_interval = interval
         self._repaint_interval_ns = max(1, round(interval * 1_000_000))
-        self._repaint_deadline_ns = self.last_repaint + self._repaint_interval_ns
+        if self._repaint_interval_ns == self._period_ns:
+            self._repaint_deadline_ns = self._deadline_ns
+        else:
+            self._repaint_deadline_ns = self.last_repaint + self._repaint_interval_ns
 
     def updateMemoryUsage(self):
         if not self.ctx.debugging:

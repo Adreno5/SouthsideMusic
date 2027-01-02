@@ -7,6 +7,7 @@ from typing import Any
 from unittest.mock import patch
 
 import numpy as np
+import sounddevice as sd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 
@@ -17,12 +18,15 @@ from core.audio_player import (  # noqa: E402
     DevicesInfo,
     PatchedAudioSegment,
     PreparedAudioBuffer,
+    getAudioDevices,
 )
+from core.config import cfg
 
 
 class OutputStream:
     def __init__(self, **settings: Any) -> None:
         self.samplerate = settings['samplerate']
+        self.settings = settings
         self.active = False
         self.closed = False
 
@@ -55,12 +59,17 @@ def checkLoads(player: AudioPlayer, directory: Path) -> None:
         assert player.getLength() == 5
         if previous is not None:
             assert previous.closed
+        stream = player.stream
         player.loadPrepared(AudioPlayer.prepareBuffer(audio(rate)))
         assert player.stream is not None and player.stream.samplerate == rate
+        assert player.stream is stream and not stream.closed
+        assert stream.settings['latency'] == 'low'
+        assert stream.settings['blocksize'] / rate <= 0.012
         assert player.sample_rate == rate
         player._audio_queue.put(None)
         player.loadGrowingStream(directory / 'stream', rate, 2)
         assert player.stream is not None and player.stream.samplerate == rate
+        assert player.stream is stream and not stream.closed
         assert player._audio_queue.empty()
         pcm = np.zeros((rate, 2), dtype=np.float32)
         player.appendGrowingStreamPcm(directory / 'stream', pcm.tobytes(), 2)
@@ -158,6 +167,80 @@ def main() -> None:
         tempfile.TemporaryDirectory() as directory,
         patch('core.audio_player.sd.OutputStream', OutputStream),
     ):
+        devices = [
+            dict(name='Mapper', hostapi=0, max_output_channels=2),
+            dict(name='Other', hostapi=0, max_output_channels=2),
+            dict(
+                name='Speakers',
+                hostapi=1,
+                max_output_channels=2,
+                default_samplerate=48000,
+            ),
+            dict(name='Speakers', hostapi=0, max_output_channels=2),
+            dict(
+                name='Headset',
+                hostapi=1,
+                max_output_channels=2,
+                default_samplerate=44100,
+            ),
+            dict(
+                name='Headset',
+                hostapi=1,
+                max_output_channels=2,
+                default_samplerate=44100,
+            ),
+            dict(name='Headset', hostapi=0, max_output_channels=2),
+        ]
+        with (
+            patch('core.audio_player.sys.platform', 'win32'),
+            patch('core.audio_player.sd.query_devices', return_value=devices),
+            patch(
+                'core.audio_player.sd.query_hostapis',
+                return_value=[
+                    dict(name='MME'),
+                    dict(name='Windows WASAPI', default_output_device=2),
+                ],
+            ),
+            patch('core.audio_player.sd.WasapiSettings', create=True),
+            patch.object(cfg, 'output_device_index', 0),
+        ):
+            outputs = getAudioDevices()
+            assert outputs[1].wasapi_index is None
+            assert outputs[3].wasapi_index == 2
+            assert outputs[6].wasapi_index is None
+            default = AudioPlayer(devices=outputs)
+            try:
+                assert default.stream is not None and not default.stream.active
+                assert default.stream.settings['device'] == 2
+                assert default.stream.samplerate == 48000
+                assert default.stream.settings['channels'] == 2
+                assert default.getCurrentOutputDevice() == outputs[0]
+                default.setOutputDevice(outputs[4])
+                assert default.stream is not None and not default.stream.active
+                assert default.stream.samplerate == 44100
+                assert default.stream.settings['device'] == 4
+                assert default.getCurrentOutputDevice() == outputs[4]
+            finally:
+                default.shutdown()
+
+            def failWasapi(**settings: Any) -> OutputStream:
+                if settings['device'] == 2:
+                    raise sd.PortAudioError('Shared mode unavailable')
+                return OutputStream(**settings)
+
+            with (
+                patch('core.audio_player.sd.OutputStream', side_effect=failWasapi),
+                patch.object(cfg, 'output_device_index', 3),
+            ):
+                fallback = AudioPlayer(devices=outputs)
+                try:
+                    assert fallback.stream is not None
+                    assert fallback.stream.settings['device'] == 3
+                    assert fallback.stream.settings['extra_settings'] is None
+                finally:
+                    fallback.shutdown()
+            with patch('core.audio_player.sys.platform', 'linux'):
+                assert all(d.wasapi_index is None for d in getAudioDevices())
         player = AudioPlayer(devices=[DevicesInfo('Test', 0)])
         player._startProducer = lambda: None
         try:

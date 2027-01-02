@@ -1,10 +1,8 @@
 from __future__ import annotations
 
-import io
 import os
 import tempfile
 import threading
-from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -13,17 +11,14 @@ import numpy as np
 
 class PcmFile:
     def __init__(self) -> None:
-        self._files = ExitStack()
-        directory = Path(__file__).resolve().parents[2] / 'data' / 'pcm'
+        directory = Path(__file__).parents[2] / 'data' / 'pcm'
         directory.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryFile(dir=directory) as file:
-            self.file = self._files.enter_context(
-                io.BufferedRandom(io.FileIO(os.dup(file.fileno()), 'r+'))
-            )
+        self.file = tempfile.SpooledTemporaryFile(max_size=256 * 1024, dir=directory)
         self.lock = threading.RLock()
 
     def __del__(self) -> None:
-        self._files.close()
+        if hasattr(self, 'file'):
+            self.file.close()
 
     def read(self, start: int, size: int) -> bytes:
         with self.lock:

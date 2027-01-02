@@ -21,6 +21,7 @@ from core.audio_analysis import SpectrumAnalyzer
 from core.audio_player import AudioPlayer, DevicesInfo, PreparedAudioBuffer
 from core.audio_processing import AudioProcessor
 from core.config import cfg
+from core.pcm_buffer import PcmBuffer
 
 
 class OutputStream:
@@ -142,6 +143,15 @@ def checkCallback(player: AudioPlayer, app: QApplication) -> None:
     previous.active = False
     player._emitPlaybackTelemetry()
     assert previous.closed
+
+    finished = []
+    player.onFullFinished.connect(lambda: finished.append('end'))
+    player.onEndingNoSound.connect(lambda: finished.append('silence'))
+    player._queueCallbackEvent('full_finished')
+    player._queueCallbackEvent('ending_no_sound')
+    player.unload()
+    player._emitPlaybackTelemetry()
+    assert not finished
 
     source = np.zeros((48000, 2), np.float32)
     source[0] = 0.1
@@ -333,6 +343,42 @@ def main() -> None:
             checkCallback(player, app)
             checkProducerIsolation(player, app)
             checkStaleSpectrum(player, app)
+            player.unload()
+            samples = PcmBuffer.fromSamples(np.full((4800, 2), 0.3, np.float32))
+            target = PreparedAudioBuffer(samples, 48000, 2)
+            with ThreadPoolExecutor(max_workers=1) as decoder:
+                for current in (False, True):
+                    ready = decoder.submit(
+                        player.startPrepared,
+                        target,
+                        Path('stream.part'),
+                        0.5,
+                        None,
+                        False,
+                        lambda: current,
+                    )
+                    assert ready.result(timeout=2) == current
+                    assert player.isPlaying() == current
+                    assert (player.samples is samples) == current
+            assert player.finishGrowingStream(Path('stream.part'))
+            assert player.loudness_gain == 0.5
+            assert not player._audio_queue.empty()
+            player.unload()
+            player.resume()
+            assert not player.isPlaying()
+            source = np.full((44100, 2), 0.2, np.float32)
+            player.loadPrepared(PreparedAudioBuffer(source, 44100, 2))
+            assert player.stream is not None
+            stream = player.stream
+            with patch.object(stream, 'start') as start:
+                start.side_effect = lambda: setattr(
+                    stream, 'active', not player._audio_queue.empty()
+                )
+                player.play()
+                assert stream.active
+                player.pause()
+                player.resume()
+                assert stream.active
         finally:
             player.shutdown()
             app.processEvents()

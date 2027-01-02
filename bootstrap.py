@@ -108,7 +108,7 @@ FREE_THREADED_REQUIREMENT_NAMES = [
 FREE_THREADED_IMPORT_CHECKS = {
     'audioop-lts': 'audioop',
     'numpy': 'numpy',
-    'pillow': 'PIL',
+    'pillow': 'PIL.Image',
     'pydub': 'pydub',
     'scipy': 'scipy',
 }
@@ -273,8 +273,12 @@ def runMain() -> None:
     creationflags = 0
     if os.name == 'nt':
         creationflags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+    env = os.environ.copy()
+    if bwindow._ft_runtime_ok is False and FREE_THREADED_PYTHON_EXE.is_file():
+        env['SOUTHSIDE_DISABLE_FT_WORKER'] = '1'
     proc = subprocess.Popen(
         [str(PYTHON_EXE), str(MAIN_SCRIPT)],
+        env=env,
         # The app root, not src/: main.py reads fonts/, icons/ and data/ through
         # relative paths. MAIN_SCRIPT is absolute and main.py puts its own folder
         # on sys.path, so imports do not depend on this.
@@ -486,7 +490,7 @@ class WheelIndex:
                 filtered = _raceMirrors(candidates, fetch)
             except Exception as error:
                 _logger.debug('index fetch failed for %s: %s', package, error)
-                return self._cachedFiles(key)
+                return self._filterFiles(self._cachedFiles(key) or [])
             with self._cache_lock:
                 self._session_files[key] = filtered
                 cached = self._cachedFiles(key) or []
@@ -519,7 +523,7 @@ class WheelIndex:
         files = self._cachedFiles(key)
         if not files:
             return None
-        return self._pick(files, requirement)
+        return self._pick(self._filterFiles(files), requirement)
 
     def _pick(
         self,
@@ -637,7 +641,7 @@ class WheelIndex:
                     return None
                 if (
                     not reuse.exists()
-                    or not looksLikeWheel(reuse)
+                    or not zipfile.is_zipfile(reuse)
                     or not verifyWheelHash(reuse, wheel.sha256)
                 ):
                     downloadWheelTo(wheel, reuse, wheel.filename)
@@ -702,12 +706,12 @@ class WheelIndex:
     def _abiFits(self, tag: str) -> bool:
         if tag == 'none':
             return True
-        # abi3 wheels work on CPython 3.2 and newer.
-        if tag == 'abi3':
-            return self._interpreter_tag.startswith('cp')
-        # Match pip exactly here: a cp39 (or even cp313) wheel does not install
-        # on cp314 unless its ABI tag is abi3.
         _interpreter_tags, allowed, _platform_tags = self._tagSets()
+        if tag == 'abi3':
+            return (
+                self._interpreter_tag.startswith('cp')
+                and self._interpreter_tag in allowed
+            )
         return tag in allowed
 
     def _platformFits(self, tag: str) -> bool:
@@ -1509,7 +1513,9 @@ def getPipEnv(env: dict[str, str] | None = None) -> dict[str, str]:
     return result
 
 
-def findCachedWheel(requirement: RequirementInfo, wheelhouse: Path) -> Path | None:
+def findCachedWheel(
+    requirement: RequirementInfo, wheelhouse: Path, index: WheelIndex | None = None
+) -> Path | None:
     normalized_name = normalizePackageName(requirement.name)
     for wheel in wheelhouse.glob('*.whl'):
         parts = wheel.name.split('-')
@@ -1519,7 +1525,14 @@ def findCachedWheel(requirement: RequirementInfo, wheelhouse: Path) -> Path | No
             continue
         if requirement.version and parts[1] != requirement.version:
             continue
-        return wheel
+        if requirement.specifier and not versionSpecifierAllows(
+            requirement.specifier, parts[1]
+        ):
+            continue
+        if index is not None and not index.matchesTags(wheel.name):
+            continue
+        if zipfile.is_zipfile(wheel):
+            return wheel
     return None
 
 
@@ -1577,15 +1590,6 @@ def verifyWheelHash(path: Path, sha256: str) -> bool:
     except OSError:
         return False
     return digest.hexdigest().lower() == sha256
-
-
-def looksLikeWheel(path: Path) -> bool:
-    """A wheel is a zip; mirrors sometimes answer with an HTML error page."""
-    try:
-        with path.open('rb') as handle:
-            return handle.read(2) == b'PK'
-    except OSError:
-        return False
 
 
 def _matchesHash(payload: bytes, sha256: str) -> bool:
@@ -2100,7 +2104,7 @@ def getMissingImports(
                 time.sleep(IMPORT_CHECK_RETRY_DELAY)
                 continue
             _logger.warning('import check failed in %s: %s', python_exe, output)
-            return list(requirement_map.values())
+            return [requirement_map[name] for name in pending]
         if not missing_names:
             return []
         for name in missing_names:
@@ -2148,6 +2152,7 @@ def _runImportCheck(
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            errors='replace',
             env=env,
             timeout=IMPORT_CHECK_TIMEOUT,
         )
@@ -2416,8 +2421,8 @@ class WheelPipeline:
         self.window.updatePackageStage(
             requirement.wheelLabel(self.python_exe), 'resolve', 'Resolving'
         )
-        cached = findCachedWheel(requirement, self.wheelhouse)
-        if cached is not None and self.index.matchesTags(cached.name):
+        cached = findCachedWheel(requirement, self.wheelhouse, self.index)
+        if cached is not None:
             return WheelFile(
                 filename=cached.name,
                 url='',
@@ -2511,10 +2516,10 @@ class WheelPipeline:
 
     def _downloadOne(self, requirement: RequirementInfo, wheel: WheelFile) -> Path:
         target = self.wheelhouse / wheel.filename
-        if looksLikeWheel(target) and verifyWheelHash(target, wheel.sha256):
+        if zipfile.is_zipfile(target) and verifyWheelHash(target, wheel.sha256):
             return target
         staged = wheel.staged_path or stagedWheelPath(wheel)
-        if looksLikeWheel(staged) and verifyWheelHash(staged, wheel.sha256):
+        if zipfile.is_zipfile(staged) and verifyWheelHash(staged, wheel.sha256):
             staged.replace(target)
             return target
         self.window.updatePackageStage(
@@ -2663,8 +2668,11 @@ class BootstrapWindow(QWidget):
                     'The log above has the details.'
                 ),
                 'install_failed': (
-                    'Dependency setup failed ({packages}). Check your network and '
-                    'restart SouthsideMusic to retry.'
+                    'Required packages failed verification ({packages}). '
+                    'Restart SouthsideMusic to retry.'
+                ),
+                'worker_unavailable': (
+                    'Starting without background acceleration ({packages}).'
                 ),
             },
             'zh': {
@@ -2710,7 +2718,8 @@ class BootstrapWindow(QWidget):
                 'online_install': '正在安装缺失依赖（{count} 个库）…',
                 'runtime_install': '正在安装 {runtime} 依赖…',
                 'startup_failed': 'SouthsideMusic 启动时退出了（代码 {code}），具体原因见上方日志。',
-                'install_failed': '依赖安装失败（{packages}）。请检查网络后重启 SouthsideMusic 重试。',
+                'install_failed': '主程序依赖检查失败（{packages}）。请重启 SouthsideMusic 重试。',
+                'worker_unavailable': '后台加速暂不可用（{packages}），正在以普通模式启动。',
             },
         }
         self._tips = self._text_map[self._language]['tips']
@@ -2967,17 +2976,14 @@ class BootstrapWindow(QWidget):
         self.beginPhase('verify')
         self.updateStatusText(self._text('checking_install'))
         self.startElapsedTicker()
-        missing = self.getMissingRuntimeRequirements()
-        if missing:
-            # A package can be installed at the right version yet unable to
-            # import (an extension whose DLL never loads). Pip calls that
-            # "already satisfied", so reinstall exactly those once.
+        missing, ft_missing = self.getMissingRuntimeRequirements()
+        if missing or ft_missing:
             self.stopElapsedTicker(self._text('checking_install'))
-            self._repairMissing(missing)
+            self._repairMissing(missing, ft_missing)
             self.beginPhase('verify')
             self.updateStatusText(self._text('checking_install'))
             self.startElapsedTicker()
-            missing = self.getMissingRuntimeRequirements()
+            missing, ft_missing = self.getMissingRuntimeRequirements()
         self.stopElapsedTicker(self._text('checking_install'))
         if missing:
             package_names = ', '.join(requirement.name for requirement in missing)
@@ -2987,10 +2993,13 @@ class BootstrapWindow(QWidget):
                 self._text('install_failed', packages=package_names),
             )
             return
-        self.progressChanged.emit(
-            100,
-            self._text('starting'),
-        )
+        status = self._text('starting')
+        if ft_missing:
+            self._ft_runtime_ok = False
+            names = ', '.join(requirement.name for requirement in ft_missing)
+            _logger.warning('starting without no-GIL worker: %s', names)
+            status = self._text('worker_unavailable', packages=names)
+        self.progressChanged.emit(100, status)
         self.mwindow.hideSlots()
         self.allDone.emit()
 
@@ -3141,54 +3150,28 @@ class BootstrapWindow(QWidget):
             self.updateStatus(requirement.name, 'Removing Old Version')
             self.runPipUninstall(python_exe, unique_names, env=env)
 
-    def _repairMissing(self, missing: list[RequirementInfo]) -> None:
-        """Reinstall packages that are present but cannot import."""
-        free_threaded = set(FREE_THREADED_REQUIREMENT_NAMES)
-        for_ft = [
-            requirement
-            for requirement in missing
-            if normalizePackageName(requirement.name) in free_threaded
-        ]
-        for_gil = [
-            requirement
-            for requirement in missing
-            if normalizePackageName(requirement.name) not in free_threaded
-        ]
-        if for_gil:
-            self.forceReinstallBroken(
-                PYTHON_EXE,
-                for_gil,
-                getRuntimeWheelhouse(PYTHON_EXE),
-                None,
-                'installed but not importable',
-            )
-        if for_ft and FREE_THREADED_PYTHON_EXE.exists():
-            self.forceReinstallBroken(
-                FREE_THREADED_PYTHON_EXE,
-                for_ft,
-                getRuntimeWheelhouse(FREE_THREADED_PYTHON_EXE),
-                getFreeThreadedEnv(),
-                'installed but not importable (no-GIL runtime)',
-            )
+    def _repairMissing(
+        self, for_gil: list[RequirementInfo], for_ft: list[RequirementInfo]
+    ) -> None:
+        for python_exe, requirements, env in (
+            (PYTHON_EXE, for_gil, None),
+            (FREE_THREADED_PYTHON_EXE, for_ft, getFreeThreadedEnv()),
+        ):
+            if not requirements:
+                continue
+            try:
+                self.forceReinstallBroken(python_exe, requirements, env)
+            except (OSError, subprocess.SubprocessError):
+                _logger.exception('dependency repair failed for %s', python_exe)
 
     def forceReinstallBroken(
         self,
         python_exe: Path,
         requirements: list[RequirementInfo],
-        wheelhouse: Path | None,
         env: dict[str, str] | None,
-        reason: str,
     ) -> bool:
-        """Reinstall packages whose files are present but do not import.
-
-        Pip reports a matching version as "already satisfied", so a wheel whose
-        files were never fully written (a broken scipy install) stays broken
-        forever unless it is reinstalled explicitly.
-        """
-        if not requirements:
-            return True
         names = ', '.join(requirement.name for requirement in requirements)
-        _logger.warning('reinstalling %s (%s)', names, reason)
+        _logger.warning('reinstalling %s in %s', names, python_exe)
         self.updateStatusText(self._text('reinstalling', packages=names))
         code = self.runPipUninstall(
             python_exe,
@@ -3209,7 +3192,9 @@ class BootstrapWindow(QWidget):
             return False
         return True
 
-    def getMissingRuntimeRequirements(self) -> list[RequirementInfo]:
+    def getMissingRuntimeRequirements(
+        self,
+    ) -> tuple[list[RequirementInfo], list[RequirementInfo]]:
         required = getRequirements()
         missing = getUnsatisfiedRequirements(
             getInstalledPackages(
@@ -3217,6 +3202,16 @@ class BootstrapWindow(QWidget):
             ),
             required,
         )
+        missing = mergeRequirements(
+            missing
+            + getMissingImports(
+                PYTHON_EXE,
+                required,
+                FREE_THREADED_IMPORT_CHECKS,
+                already_unsatisfied=missing,
+            )
+        )
+        ft_missing: list[RequirementInfo] = []
         if self._ft_runtime_ok:
             ft_required = getFreeThreadedRequirements()
             ft_missing = getUnsatisfiedRequirements(
@@ -3234,12 +3229,12 @@ class BootstrapWindow(QWidget):
                     ft_required,
                     FREE_THREADED_IMPORT_CHECKS,
                     env=getFreeThreadedEnv(),
+                    already_unsatisfied=ft_missing,
                 )
             )
-            missing = mergeRequirements(missing + ft_missing)
         if not isFullPySideInstalled():
             missing = mergeRequirements(missing + getWebEngineRequirements(required))
-        return missing
+        return missing, ft_missing
 
     def emitInstallProgress(self, value: int, text: str) -> None:
         """Report a percentage of the *current phase*'s own progress."""
@@ -3753,8 +3748,8 @@ class BootstrapWindow(QWidget):
         outcomes: dict[str, WheelFile | None] = {}
         pending: list[RequirementInfo] = []
         for requirement in batch:
-            cached = findCachedWheel(requirement, wheelhouse)
-            if cached is not None and index.matchesTags(cached.name):
+            cached = findCachedWheel(requirement, wheelhouse, index)
+            if cached is not None:
                 self.showCachedWheel(requirement.name)
                 self.markDownloadComplete(requirement.name, False)
                 outcomes[requirement.name] = WheelFile(

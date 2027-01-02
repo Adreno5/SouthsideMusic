@@ -5,6 +5,7 @@ import os
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import zipfile
 from io import BytesIO
@@ -18,9 +19,97 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import bootstrap
 import build
+from src.core.free_threaded_worker import FreeThreadedJsonSender
 
 
 class BootstrapImportCheckTests(unittest.TestCase):
+    def test_shared_packages_are_repaired_in_the_runtime_that_failed(self) -> None:
+        packages = [
+            bootstrap.RequirementInfo(name, '1')
+            for name in ('numpy', 'scipy', 'pillow')
+        ]
+        for main, worker in (([], packages), (packages, []), ([], [])):
+            with self.subTest(main=bool(main), worker=bool(worker)):
+                window = Mock(
+                    _ft_runtime_ok=True, _gil_unsatisfied=[], _ft_unsatisfied=[]
+                )
+                window.getMissingRuntimeRequirements.side_effect = lambda: (
+                    bootstrap.BootstrapWindow.getMissingRuntimeRequirements(window)
+                )
+                window._repairMissing.side_effect = lambda *args: (
+                    bootstrap.BootstrapWindow._repairMissing(window, *args)
+                )
+                with (
+                    patch.object(bootstrap, 'getRequirements', return_value=packages),
+                    patch.object(
+                        bootstrap, 'getFreeThreadedRequirements', return_value=packages
+                    ),
+                    patch.object(
+                        bootstrap,
+                        'getInstalledPackages',
+                        side_effect=[main, worker] * 2,
+                    ),
+                    patch.object(bootstrap, 'isFullPySideInstalled', return_value=True),
+                    patch.object(bootstrap, 'getMissingImports', return_value=[]),
+                ):
+                    bootstrap.BootstrapWindow.installRequirements(window)
+                expected = []
+                if not main:
+                    expected.append(bootstrap.PYTHON_EXE)
+                if not worker:
+                    expected.append(bootstrap.FREE_THREADED_PYTHON_EXE)
+                self.assertEqual(
+                    [
+                        call.args[0]
+                        for call in window.forceReinstallBroken.call_args_list
+                    ],
+                    expected,
+                )
+                if main:
+                    window.allDone.emit.assert_called_once()
+                    self.assertFalse(window._ft_runtime_ok)
+                else:
+                    window.allDone.emit.assert_not_called()
+
+    def test_worker_failure_disables_only_the_launched_process(self) -> None:
+        with (
+            patch.dict(os.environ, {'SOUTHSIDE_DISABLE_FT_WORKER': '0'}),
+            patch.object(bootstrap, 'bwindow', Mock(_ft_runtime_ok=False), create=True),
+            patch.object(bootstrap, 'app', create=True),
+            patch.object(bootstrap, 'FREE_THREADED_PYTHON_EXE', Path(sys.executable)),
+            patch.object(bootstrap.subprocess, 'Popen') as launch,
+        ):
+            launch.return_value.returncode = 0
+            bootstrap.runMain()
+            self.assertEqual(os.environ['SOUTHSIDE_DISABLE_FT_WORKER'], '0')
+            with patch.dict(os.environ, launch.call_args.kwargs['env']):
+                worker = FreeThreadedJsonSender()
+                with patch.object(worker, '_findInterpreter') as find:
+                    self.assertIsNone(worker.call('capabilities', {}))
+                find.assert_not_called()
+
+    def test_check_crash_only_reports_pending_imports(self) -> None:
+        numpy = bootstrap.RequirementInfo('numpy')
+        scipy = bootstrap.RequirementInfo('scipy')
+        with (
+            patch.object(bootstrap, 'IMPORT_CHECK_ATTEMPTS', 2),
+            patch.object(bootstrap, 'IMPORT_CHECK_RETRY_DELAY', 0),
+            patch.object(
+                bootstrap,
+                '_runImportCheck',
+                side_effect=[
+                    ({'scipy'}, [], ''),
+                    (None, [], 'crashed'),
+                ],
+            ),
+        ):
+            missing = bootstrap.getMissingImports(
+                Path('python.exe'),
+                [numpy, scipy],
+                bootstrap.FREE_THREADED_IMPORT_CHECKS,
+            )
+        self.assertEqual(missing, [scipy])
+
     def test_installed_package_scan_filters_names_and_keeps_conflicts(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             runtime = Path(temp_dir) / 'python'
@@ -112,6 +201,55 @@ class BootstrapImportCheckTests(unittest.TestCase):
 
 
 class BootstrapWheelTests(unittest.TestCase):
+    def test_offline_index_ignores_wheels_for_other_runtime(self) -> None:
+        mirror = bootstrap.MIRRORS['PyPI']
+        key = f'{bootstrap._indexCacheKey(mirror)}:numpy'
+        index = bootstrap.WheelIndex(mirror, Path('python.exe'))
+        index._tag_cache = [('cp314', 'cp314t', 'win_amd64')]
+        index._interpreter_tag = 'cp314'
+        index._entries[key] = {
+            'time': time.time(),
+            'files': [
+                {
+                    'filename': f'numpy-1-cp314-{abi}-win_amd64.whl',
+                    'url': 'file:///numpy',
+                }
+                for abi in ('cp314t', 'cp314', 'abi3')
+            ],
+        }
+        with patch.object(bootstrap, 'fetchBytes', side_effect=OSError('offline')):
+            wheel = index.resolve(bootstrap.RequirementInfo('numpy', '1'))
+        self.assertIsNotNone(wheel)
+        self.assertEqual(wheel.filename, 'numpy-1-cp314-cp314t-win_amd64.whl')
+        self.assertEqual(
+            index.resolveCached(bootstrap.RequirementInfo('numpy', '1')), wheel
+        )
+
+    def test_truncated_cached_wheel_is_downloaded_again(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            (root / 'Lib/site-packages').mkdir(parents=True)
+            wheel = root / 'demo-1-py3-none-any.whl'
+            wheel.write_bytes(b'PKtruncated')
+            source = root / 'source.zip'
+            with zipfile.ZipFile(source, 'w') as archive:
+                archive.writestr('demo/__init__.py', b'')
+            pipeline = bootstrap.WheelPipeline(
+                Mock(),
+                root / 'python.exe',
+                '',
+                [bootstrap.RequirementInfo('demo', '1')],
+                root,
+                None,
+            )
+            replacement = bootstrap.WheelFile(wheel.name, source.as_uri(), '', '1', '')
+            with (
+                patch.object(bootstrap, 'DATA_DIR', root),
+                patch.object(pipeline.index, 'resolve', return_value=replacement),
+            ):
+                self.assertEqual(pipeline.run(), [])
+            self.assertEqual(wheel.read_bytes(), source.read_bytes())
+
     def test_missing_packages_start_install_without_mirror_selection(self) -> None:
         window = Mock()
         required = [bootstrap.RequirementInfo('demo', '1')]

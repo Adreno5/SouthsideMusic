@@ -462,7 +462,7 @@ class FreeThreadedJsonSender:
         self._process: subprocess.Popen | None = None
         self._reader_thread: threading.Thread | None = None
         self._interpreter: Path | None = None
-        self._shutdown = False
+        self._shutdown = os.environ.get('SOUTHSIDE_DISABLE_FT_WORKER') == '1'
 
     def submit(
         self,

@@ -4,7 +4,7 @@ import json
 
 from typing import Any
 
-from .. import API_HOST, getCurrentSession
+from .. import API_HOST, Session, getCurrentSession
 from ..utils.crypto import _eapi_decrypt, _eapi_encrypt
 from .exception import LoginRequiredException
 
@@ -12,7 +12,14 @@ from .exception import LoginRequiredException
 LOGIN_REQUIRED = LoginRequiredException('login required')
 
 
-def eapi(path, data, session=None, method='POST') -> Any:
+def eapi(
+    path: str,
+    data: dict,
+    session: Session | None = None,
+    method: str = 'POST',
+    *,
+    timeout: float | None = None,
+) -> Any:
     """eapi request (windows desktop client APIs)."""
     session = session or getCurrentSession()
     payload = {
@@ -29,6 +36,7 @@ def eapi(path, data, session=None, method='POST') -> Any:
         headers={'User-Agent': session.UA_EAPI, 'Referer': ''},
         cookies={**session.eapi_config},
         data={**digest},
+        timeout=timeout,
     )
     content = rsp.content
     try:

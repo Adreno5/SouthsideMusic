@@ -5,6 +5,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from requests.exceptions import ReadTimeout
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 
 from core.models import QualityLevelInfo, QualityPrivilegeInfo
@@ -12,6 +14,15 @@ from core.netease_backend import NeteaseCloudMusicBackend
 
 
 class NeteaseQualityPrivilegeTests(unittest.TestCase):
+    def test_quality_request_has_a_timeout(self) -> None:
+        with (
+            patch('ncm.Session.request', side_effect=ReadTimeout) as request,
+            self.assertRaises(ReadTimeout),
+        ):
+            NeteaseCloudMusicBackend().getSongQualityPrivilege('1')
+
+        self.assertGreater(request.call_args.kwargs.get('timeout', 0), 0)
+
     def test_null_charge_list_preserves_maximum_quality(self) -> None:
         for max_br, display_text in ((0, '未知音质'), (999000, '无损')):
             with self.subTest(max_br=max_br):

@@ -8,6 +8,7 @@ from typing import Any
 from unittest.mock import Mock, patch
 
 import numpy as np
+from requests.exceptions import ReadTimeout, RequestException
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 
@@ -44,7 +45,7 @@ class OutputStream:
         self.closed = True
 
 
-def checkQualitySync(max_br: int, stale: bool = False) -> None:
+def checkQualitySync(result: int | RequestException, stale: bool = False) -> None:
     tasks: list[Callable[[], None]] = []
 
     def deferTask(fn: Callable[[], None], *args: Any) -> None:
@@ -56,7 +57,11 @@ def checkQualitySync(max_br: int, stale: bool = False) -> None:
         patch('core.playing_manager.getBackend') as backend,
         patch('core.playing_manager.event_bus.emit') as emit,
     ):
-        backend.return_value.getSongQualityPrivilege.return_value.max_br = max_br
+        lookup = backend.return_value.getSongQualityPrivilege
+        if isinstance(result, RequestException):
+            lookup.side_effect = result
+        else:
+            lookup.return_value.max_br = result
         player = AudioPlayer(devices=[DevicesInfo('Test', 0)])
         player._startProducer = lambda: None
         manager = PlayingManager(None)
@@ -123,13 +128,18 @@ def checkQualitySync(max_br: int, stale: bool = False) -> None:
             if stale:
                 manager._play_seq += 1
             tasks[0]()
+            lookup.assert_called_once_with(selection.song.id)
             assert player.stream is stream and not stream.closed
             assert player.is_playing and manager.crossfading
             assert player._timeline is timeline
             assert manager._transition_end == boundary[1]
             assert manager._play_seq == play_seq + int(stale)
             manager._playDownloadingStorable.assert_not_called()
-            expected_br = 3200000 if stale else min(max_br, 3200000)
+            expected_br = (
+                3200000
+                if stale or isinstance(result, RequestException)
+                else min(result, 3200000)
+            )
             assert manager.getCurrentRequestBr() == expected_br
             if expected_br != 3200000:
                 emit.assert_called_once_with(Events.REQUEST_BR_CHANGED, expected_br)
@@ -255,6 +265,7 @@ def main() -> None:
     for max_br in (320000, 3200000, 4000000):
         checkQualitySync(max_br)
     checkQualitySync(320000, stale=True)
+    checkQualitySync(ReadTimeout('read timed out'))
     checkOverlappingTransitions()
     checkGainChange()
     app.processEvents()

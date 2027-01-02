@@ -2338,10 +2338,16 @@ class PlayingManager(QObject):
         if self._stream_reader is None and song_storable.content_cache_hash:
 
             def _setMaxBr() -> None:
-                target_br = min(
-                    getBackend().getSongQualityPrivilege(song_storable.id).max_br,
-                    self.ctx.config.target_request_br,
-                )
+                try:
+                    privilege = getBackend().getSongQualityPrivilege(song_storable.id)
+                except requests.RequestException as error:
+                    self._logger.warning(
+                        'failed to refresh cached song quality for %s: %s',
+                        song_storable.id,
+                        error,
+                    )
+                    return
+                target_br = min(privilege.max_br, self.ctx.config.target_request_br)
 
                 def _applyMaxBr() -> None:
                     if (

@@ -98,7 +98,7 @@ def getTrackPrivilege(
     data: dict = {'ids': json.dumps(ids)}
     if trialMode is not None:
         data['trialMode'] = trialMode
-    return eapi('/api/song/enhance/privilege', data)
+    return eapi('/api/song/enhance/privilege', data, timeout=8)
 
 
 def getTrackLyricsNew(song_id: str) -> dict:

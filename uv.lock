@@ -3787,7 +3787,7 @@ wheels = [
 
 [[package]]
 name = "southsidemusic"
-version = "56"
+version = "57"
 source = { virtual = "." }
 dependencies = [
     { name = "anthropic" },
